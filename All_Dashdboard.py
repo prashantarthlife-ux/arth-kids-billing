@@ -1910,7 +1910,6 @@ def _compute_nykaa_window_summary(
   ret_rto_m = rto_m | ret_m
   deliv_m = st_l == "delivered"
 
-  # Dispatched on Nykaa: shipped, delivered, in-transit, RTO, return, or exchange (excludes cancelled / pending)
   disp_m = nc_m & (
       deliv_m
       | st_l.str.contains("ship|transit|dispat", na=False)
@@ -2383,9 +2382,11 @@ def render_combined_channels_page():
       )
 
   avail_months_comb = sorted(
-      all_months_series.astype(str).unique().tolist(), reverse=True
+      all_months_series.dropna().astype(str).unique().tolist(), reverse=True
   )
-  latest_m_comb = avail_months_series.max().strftime("%Y-%m")
+  latest_m_comb = (
+      avail_months_comb[0] if avail_months_comb else max_d.strftime("%Y-%m")
+  )
   def_end_comb = _resolve_default_latest_date(min_d, max_d)
   def_start_comb, _ = _month_bounds(latest_m_comb, min_d, def_end_comb)
   _sync_refresh_dates("comb", min_d, max_d, def_start_comb, def_end_comb)
@@ -2482,7 +2483,6 @@ def render_combined_channels_page():
     st.error("Start Date must be on or before End Date.")
     return
 
-  # Current window per-channel calculations (each with its exact native logic)
   cur_map = {
       "Shopify": _compute_shopify_window_summary(
           df_orders, df_disp, df_rev, start_date, end_date
@@ -2491,7 +2491,6 @@ def render_combined_channels_page():
       "Nykaa": _compute_nykaa_window_summary(df_nykaa, start_date, end_date),
   }
 
-  # Previous equal-length window for period-over-period comparison
   span_days = max((end_date - start_date).days + 1, 1)
   prev_end = start_date - datetime.timedelta(days=1)
   prev_start = prev_end - datetime.timedelta(days=span_days - 1)
@@ -2530,7 +2529,6 @@ def render_combined_channels_page():
   )
   combined_aov = tot_gross_rev / tot_ord_created if tot_ord_created > 0 else 0.0
 
-  # Executive KPI Row (5 Cards)
   k1, k2, k3, k4, k5 = st.columns(5)
   with k1:
     _html(f"""
@@ -2590,10 +2588,11 @@ def render_combined_channels_page():
 
   st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
-  # Build daily combined dataframe across selected date bounds
   all_days_idx = pd.date_range(start=start_date, end=end_date, freq="D").date
   daily_frames = [
-      x["daily"] for x in active_cur if x["daily"] is not None and not x["daily"].empty
+      x["daily"]
+      for x in active_cur
+      if x["daily"] is not None and not x["daily"].empty
   ]
   if daily_frames:
     raw_daily_comb = pd.concat(daily_frames, ignore_index=True)
@@ -2639,7 +2638,6 @@ def render_combined_channels_page():
       0.0,
   )
 
-  # Channel summary table
   ch_rows = []
   for x in active_cur:
     g_v = x["gross_rev"]
@@ -2664,7 +2662,6 @@ def render_combined_channels_page():
     })
   ch_summary_df = pd.DataFrame(ch_rows)
 
-  # Executive Insight Callout
   top_rev_row = ch_summary_df.sort_values(
       "Net_Revenue_INR", ascending=False
   ).iloc[0]
@@ -2687,11 +2684,11 @@ def render_combined_channels_page():
     """)
 
   # ============================================================================
-  # SECTION 1: GROSS REVENUE & NET REVENUE CHARTS
+  # CHART 1: GROSS REVENUE & NET REVENUE
   # ============================================================================
   _html(f"""
     <div class="sec-header-rev">
-        <div class="sec-title">💰 Section 1: Combined Gross Revenue vs. Net Revenue (Gross: ₹{tot_gross_rev:,.2f} | Net: ₹{tot_net_rev:,.2f})</div>
+        <div class="sec-title">💰 Chart 1: Combined Gross Revenue vs. Net Revenue (Gross: ₹{tot_gross_rev:,.2f} | Net: ₹{tot_net_rev:,.2f})</div>
         <div class="sec-sub">Daily Gross vs. Net Revenue Trend + Channel-Wise Gross & Net Revenue Breakdown (Native Channel Deduction Rules)</div>
     </div>
     """)
@@ -2794,7 +2791,9 @@ def render_combined_channels_page():
             cliponaxis=False,
         )
     )
-    max_ch_rev = max(float(ch_summary_df["Gross_Revenue_INR"].max()) * 1.28, 100.0)
+    max_ch_rev = max(
+        float(ch_summary_df["Gross_Revenue_INR"].max()) * 1.28, 100.0
+    )
     _style_fig(
         fig_ch_gn,
         height=395,
@@ -2809,11 +2808,11 @@ def render_combined_channels_page():
     _html("</div>")
 
   # ============================================================================
-  # SECTION 2: TOTAL ORDERS CREATED & TOTAL ORDERS DISPATCHED CHARTS
+  # CHART 2: TOTAL ORDERS CREATED & TOTAL ORDERS DISPATCHED
   # ============================================================================
   _html(f"""
     <div class="sec-header-ord">
-        <div class="sec-title">📦 Section 2: Total Orders Created vs. Total Orders Dispatched (Created: {tot_ord_created:,} | Dispatched: {tot_ord_dispatched:,})</div>
+        <div class="sec-title">📦 Chart 2: Total Orders Created vs. Total Orders Dispatched (Created: {tot_ord_created:,} | Dispatched: {tot_ord_dispatched:,})</div>
         <div class="sec-sub">Daily Created vs. Dispatched Order Velocity & Channel-Wise Fulfillment Comparison</div>
     </div>
     """)
@@ -5961,7 +5960,8 @@ def render_shopify_forecast_page():
       sigma = min(sigma, baseline_level * 0.35)
       step_scale = np.sqrt(
           1.0
-          + np.arange(1, days_ahead + 1, dtype=float) / max(len(recent_14), 1)
+          + np.arange(1, days_ahead + 1, dtype=float)
+          / max(len(recent_14), 1)
       )
       margin = z_score * sigma * step_scale
       lower = np.maximum(preds * 0.35, preds - margin)
