@@ -219,8 +219,9 @@ section[data-testid="stSidebar"] {
     gap: 16px;
     flex-wrap: wrap;
 }
-.exec-banner.myntra { background: linear-gradient(135deg, #0F172A 0%, #831843 55%, #7C3AED 100%); }
-.exec-banner.nykaa  { background: linear-gradient(135deg, #0F172A 0%, #9D174D 55%, #7C3AED 100%); }
+.exec-banner.combined { background: linear-gradient(135deg, #0F172A 0%, #1E1B4B 42%, #4F46E5 78%, #0EA5E9 100%); }
+.exec-banner.myntra   { background: linear-gradient(135deg, #0F172A 0%, #831843 55%, #7C3AED 100%); }
+.exec-banner.nykaa    { background: linear-gradient(135deg, #0F172A 0%, #9D174D 55%, #7C3AED 100%); }
 .exec-banner-left { display: flex; align-items: center; gap: 16px; }
 .exec-title { font-size: 24px; font-weight: 800; letter-spacing: -0.4px; margin: 0; color: #FFFFFF; }
 .exec-sub   { font-size: 13px; opacity: 0.9; margin-top: 4px; color: #F8FAFC; }
@@ -285,6 +286,28 @@ div[data-testid="stPlotlyChart"] > div {
 }
 
 /* Channel Section Headers & KPI Cards */
+.sec-header-rev {
+    background: linear-gradient(90deg, #EEF2FF 0%, #FFFFFF 100%);
+    border-left: 5px solid #4F46E5;
+    border-radius: 14px;
+    padding: 14px 20px;
+    margin-top: 14px;
+    margin-bottom: 14px;
+    border-top: 1px solid #E0E7FF;
+    border-right: 1px solid #E0E7FF;
+    border-bottom: 1px solid #E0E7FF;
+}
+.sec-header-ord {
+    background: linear-gradient(90deg, #ECFEFF 0%, #FFFFFF 100%);
+    border-left: 5px solid #0EA5E9;
+    border-radius: 14px;
+    padding: 14px 20px;
+    margin-top: 18px;
+    margin-bottom: 14px;
+    border-top: 1px solid #CFFAFE;
+    border-right: 1px solid #CFFAFE;
+    border-bottom: 1px solid #CFFAFE;
+}
 .sec-header-rto {
     background: linear-gradient(90deg, #FFF1F2 0%, #FFFFFF 100%);
     border-left: 5px solid #EF4444;
@@ -388,15 +411,9 @@ div[data-testid="stPlotlyChart"] > div {
         padding: 18px 20px;
         border-radius: 18px;
     }
-    .exec-title {
-        font-size: 20px;
-    }
-    .kpi-main-num {
-        font-size: 24px;
-    }
-    .kpi-val {
-        font-size: 19px;
-    }
+    .exec-title { font-size: 20px; }
+    .kpi-main-num { font-size: 24px; }
+    .kpi-val { font-size: 19px; }
 }
 
 @media (max-width: 640px) {
@@ -414,9 +431,7 @@ div[data-testid="stPlotlyChart"] > div {
         padding: 12px 14px;
         border-radius: 14px;
     }
-    .hub-brand-title {
-        font-size: 15.5px;
-    }
+    .hub-brand-title { font-size: 15.5px; }
     .exec-banner {
         padding: 14px 16px;
         border-radius: 16px;
@@ -424,33 +439,21 @@ div[data-testid="stPlotlyChart"] > div {
         align-items: flex-start;
         gap: 10px;
     }
-    .exec-banner-left {
-        gap: 11px;
-    }
-    .exec-title {
-        font-size: 17px;
-    }
-    .exec-sub {
-        font-size: 11.5px;
-    }
+    .exec-banner-left { gap: 11px; }
+    .exec-title { font-size: 17px; }
+    .exec-sub { font-size: 11.5px; }
     .exec-pill {
         font-size: 11.5px;
         padding: 6px 12px;
         white-space: normal;
     }
-    .sec-title {
-        font-size: 15.5px;
-    }
+    .sec-title { font-size: 15.5px; }
     .kpi-card {
         padding: 14px 15px;
         margin-bottom: 8px;
     }
-    .kpi-main-num {
-        font-size: 22px;
-    }
-    .kpi-val {
-        font-size: 18px;
-    }
+    .kpi-main-num { font-size: 22px; }
+    .kpi-val { font-size: 18px; }
     .kpi-ico {
         width: 44px;
         height: 44px;
@@ -739,7 +742,7 @@ def _make_donut_fig(labels, values, colors, center_text):
               line=dict(color="#FFFFFF", width=2.5),
           ),
           hovertemplate=(
-              "<b>%{label}</b><br>Unique Orders: %{value:,}<br>Share:"
+              "<b>%{label}</b><br>Value: %{value:,.0f}<br>Share:"
               " %{percent}<extra></extra>"
           ),
       )
@@ -1027,7 +1030,7 @@ if not st.session_state["authenticated"]:
     <div class="login-wrap">
         {LOGO_LOGIN_HTML}
         <div class="login-title">ARTH LIFE Kids Fashion</div>
-        <div class="login-sub">Individual Channel Analytics — Please Sign In</div>
+        <div class="login-sub">Omnichannel & Individual Channel Analytics — Please Sign In</div>
     </div>
     """)
   _, mid_col, _ = st.columns([1.15, 1, 1.15])
@@ -1482,7 +1485,522 @@ def load_nykaa_data(file_src):
 
 
 # ==============================================================================
-# 4B. CUSTOMER COHORT MATRIX BUILDER (INFORMATIVE BOTTOM SECTION)
+# 4B. UNIFIED MULTI-CHANNEL NORMALIZER (PRESERVING EXACT CHANNEL LOGIC)
+# ==============================================================================
+def _compute_shopify_window_summary(
+    df_orders: pd.DataFrame,
+    df_disp: pd.DataFrame,
+    df_rev: pd.DataFrame,
+    start_date: datetime.date,
+    end_date: datetime.date,
+):
+  """Compute Shopify totals & daily series using exact Shopify created-Order_ID logic."""
+  empty_daily = pd.DataFrame(
+      columns=[
+          "Date",
+          "Channel",
+          "Gross_Revenue",
+          "Net_Revenue",
+          "Orders_Created",
+          "Orders_Dispatched",
+          "Delivered_Orders",
+          "Return_RTO_Orders",
+      ]
+  )
+  empty_res = {
+      "channel": "Shopify",
+      "gross_rev": 0.0,
+      "net_rev": 0.0,
+      "return_amt": 0.0,
+      "orders_created": 0,
+      "orders_dispatched": 0,
+      "delivered_orders": 0,
+      "rto_return_orders": 0,
+      "exchange_orders": 0,
+      "daily": empty_daily,
+  }
+  if df_orders is None or df_orders.empty:
+    return empty_res
+
+  p_orders = df_orders[
+      (df_orders["Order_Date_dt"].dt.date >= start_date)
+      & (df_orders["Order_Date_dt"].dt.date <= end_date)
+  ].copy()
+  fin_col = _find_col(p_orders, ["Financial_Status"])
+  if fin_col:
+    p_orders = p_orders[
+        p_orders[fin_col].fillna("").astype(str).str.strip().str.lower()
+        != "voided"
+    ].copy()
+
+  base_oid_col = _find_col(p_orders, ["Base_Order_ID", "Order_ID", "Name"])
+  if not base_oid_col or p_orders.empty:
+    return empty_res
+
+  p_orders[base_oid_col] = p_orders[base_oid_col].astype(str).str.strip()
+  p_orders_uniq = p_orders.drop_duplicates(subset=[base_oid_col]).copy()
+  period_ids = set(p_orders_uniq[base_oid_col].dropna())
+
+  disp_base_col = (
+      _find_col(df_disp, ["Base_Order_ID", "Order_ID"])
+      if (df_disp is not None and not df_disp.empty)
+      else None
+  )
+  p_disp = (
+      df_disp[
+          df_disp[disp_base_col].astype(str).str.strip().isin(period_ids)
+      ].copy()
+      if disp_base_col
+      else pd.DataFrame()
+  )
+  if not p_disp.empty and disp_base_col:
+    p_disp[disp_base_col] = p_disp[disp_base_col].astype(str).str.strip()
+    status_col_d = _find_col(p_disp, ["Shipment_Status", "Status"])
+    status_u = (
+        p_disp[status_col_d].fillna("").astype(str).str.strip().str.upper()
+        if status_col_d
+        else pd.Series([""] * len(p_disp), index=p_disp.index)
+    )
+    del_col_d = _find_col(p_disp, ["Delivered_Date"])
+    has_del = (
+        (
+            p_disp[del_col_d].notna()
+            & (p_disp[del_col_d].astype(str).str.strip() != "")
+        )
+        if del_col_d
+        else pd.Series([False] * len(p_disp), index=p_disp.index)
+    )
+    is_rto = (
+        p_disp["Is_RTO"].astype(bool)
+        if "Is_RTO" in p_disp.columns
+        else pd.Series([False] * len(p_disp), index=p_disp.index)
+    )
+    is_del = (
+        p_disp["Is_Delivered"].astype(bool)
+        if "Is_Delivered" in p_disp.columns
+        else pd.Series([False] * len(p_disp), index=p_disp.index)
+    )
+    is_bad = status_u.isin(["CANCELLED", "CANCELED", "LOST"])
+    true_del = (
+        (
+            is_del
+            | (
+                status_u.isin(["SHIPPED", "PROCESSING", "OUT_FOR_DELIVERY"])
+                & has_del
+            )
+        )
+        & (~is_rto)
+        & (~is_bad)
+    )
+    dispatched_ids = set(p_disp[disp_base_col].dropna())
+    del_oids = set(p_disp[true_del][disp_base_col].dropna())
+    rto_all_oids = set(p_disp[is_rto][disp_base_col].dropna())
+  else:
+    dispatched_ids = set()
+    del_oids = set()
+    rto_all_oids = set()
+
+  rev_base_col = (
+      _find_col(df_rev, ["Base_Order_ID", "Order_ID"])
+      if (df_rev is not None and not df_rev.empty)
+      else None
+  )
+  rev_status_col = (
+      _find_col(
+          df_rev, ["Reverse_Status", "Return_Status", "Exchange_Status", "Status"]
+      )
+      if (df_rev is not None and not df_rev.empty)
+      else None
+  )
+  if rev_base_col:
+    rev_work = df_rev.copy()
+    rev_work["_base_oid"] = rev_work[rev_base_col].astype(str).str.strip()
+    p_rev_all = rev_work[rev_work["_base_oid"].isin(period_ids)].copy()
+    if rev_status_col and not p_rev_all.empty:
+      rev_st_u = (
+          p_rev_all[rev_status_col]
+          .fillna("")
+          .astype(str)
+          .str.strip()
+          .str.upper()
+      )
+      canc_tokens = {"CANCELLED", "CANCELED", "VOID"}
+      canc_exch_oids = set(
+          p_rev_all[rev_st_u.isin(canc_tokens)]["_base_oid"].dropna()
+      )
+      act_exch_oids = set(
+          p_rev_all[~rev_st_u.isin(canc_tokens)]["_base_oid"].dropna()
+      )
+    else:
+      canc_exch_oids = set()
+      act_exch_oids = set(p_rev_all["_base_oid"].dropna())
+  else:
+    canc_exch_oids = set()
+    act_exch_oids = set()
+
+  all_ret_oids = rto_all_oids.union(canc_exch_oids)
+
+  p_orders_uniq["_d"] = p_orders_uniq["Order_Date_dt"].dt.date
+  p_orders_uniq["_is_disp"] = p_orders_uniq[base_oid_col].isin(dispatched_ids)
+  p_orders_uniq["_is_del"] = p_orders_uniq[base_oid_col].isin(del_oids)
+  p_orders_uniq["_is_ret"] = p_orders_uniq[base_oid_col].isin(all_ret_oids)
+  p_orders_uniq["_ret_amt"] = np.where(
+      p_orders_uniq["_is_ret"], p_orders_uniq["Order_Total"], 0.0
+  )
+
+  gross_rev = float(p_orders_uniq["Order_Total"].sum())
+  ret_amt = float(p_orders_uniq["_ret_amt"].sum())
+  net_rev = max(gross_rev - ret_amt, 0.0)
+
+  daily = (
+      p_orders_uniq.groupby("_d")
+      .agg(
+          Gross_Revenue=("Order_Total", "sum"),
+          Return_Amt=("_ret_amt", "sum"),
+          Orders_Created=(base_oid_col, "nunique"),
+          Orders_Dispatched=("_is_disp", "sum"),
+          Delivered_Orders=("_is_del", "sum"),
+          Return_RTO_Orders=("_is_ret", "sum"),
+      )
+      .reset_index()
+      .rename(columns={"_d": "Date"})
+  )
+  daily["Net_Revenue"] = np.maximum(
+      daily["Gross_Revenue"] - daily["Return_Amt"], 0.0
+  )
+  daily["Channel"] = "Shopify"
+  daily = daily[[
+      "Date",
+      "Channel",
+      "Gross_Revenue",
+      "Net_Revenue",
+      "Orders_Created",
+      "Orders_Dispatched",
+      "Delivered_Orders",
+      "Return_RTO_Orders",
+  ]]
+
+  return {
+      "channel": "Shopify",
+      "gross_rev": gross_rev,
+      "net_rev": net_rev,
+      "return_amt": ret_amt,
+      "orders_created": int(p_orders_uniq[base_oid_col].nunique()),
+      "orders_dispatched": int(len(dispatched_ids)),
+      "delivered_orders": int(len(del_oids)),
+      "rto_return_orders": int(len(rto_all_oids) + len(canc_exch_oids)),
+      "exchange_orders": int(len(act_exch_oids)),
+      "daily": daily,
+  }
+
+
+def _compute_myntra_window_summary(
+    df_myntra: pd.DataFrame,
+    start_date: datetime.date,
+    end_date: datetime.date,
+):
+  """Compute Myntra totals & daily series using exact Myntra unique-order logic."""
+  empty_daily = pd.DataFrame(
+      columns=[
+          "Date",
+          "Channel",
+          "Gross_Revenue",
+          "Net_Revenue",
+          "Orders_Created",
+          "Orders_Dispatched",
+          "Delivered_Orders",
+          "Return_RTO_Orders",
+      ]
+  )
+  empty_res = {
+      "channel": "Myntra",
+      "gross_rev": 0.0,
+      "net_rev": 0.0,
+      "return_amt": 0.0,
+      "orders_created": 0,
+      "orders_dispatched": 0,
+      "delivered_orders": 0,
+      "rto_return_orders": 0,
+      "exchange_orders": 0,
+      "daily": empty_daily,
+  }
+  if df_myntra is None or df_myntra.empty:
+    return empty_res
+
+  sub = df_myntra[
+      (df_myntra["order_date_dt"].dt.date >= start_date)
+      & (df_myntra["order_date_dt"].dt.date <= end_date)
+  ].copy()
+  if sub.empty:
+    return empty_res
+
+  has_p = sub["packing_date_dt"].notna()
+  i_col = _find_col(sub, ["invoice_number", "Invoice Number"])
+  has_i = (
+      (sub[i_col].fillna("").astype(str).str.strip() != "")
+      if i_col
+      else pd.Series([False] * len(sub), index=sub.index)
+  )
+  d_mask = (
+      has_p
+      | has_i
+      | sub["Status_Clean"].isin(
+          ["delivered", "in_transit", "reverse_in_transit", "shipped"]
+      )
+  )
+
+  rt_s = sub["Return_Type_Clean"]
+  st_s = sub["Status_Clean"]
+  in_r = (
+      sub["_in_rto_returns_sheet"].astype(bool)
+      if "_in_rto_returns_sheet" in sub.columns
+      else pd.Series([False] * len(sub), index=sub.index)
+  )
+  in_e = (
+      sub["_in_exchanges_sheet"].astype(bool)
+      if "_in_exchanges_sheet" in sub.columns
+      else pd.Series([False] * len(sub), index=sub.index)
+  )
+
+  ex_mask = rt_s.str.contains("exchange", na=False) | in_e
+  rto_m = (~ex_mask) & (
+      rt_s.str.contains("rto", na=False)
+      | st_s.str.contains("rto", na=False)
+      | (in_r & (~rt_s.str.contains("return", na=False)))
+  )
+  cret_m = (
+      (~ex_mask)
+      & (~rto_m)
+      & (
+          rt_s.str.contains("return", na=False)
+          | st_s.str.contains("reverse", na=False)
+          | in_r
+      )
+  )
+  deliv_m = st_s == "delivered"
+  ret_rto_m = rto_m | cret_m
+
+  sub["_d"] = sub["order_date_dt"].dt.date
+  sub["_ret_amt"] = np.where(ret_rto_m, sub["seller_paid_amount"], 0.0)
+
+  gross_rev = float(sub["seller_paid_amount"].sum())
+  ret_amt = float(sub["_ret_amt"].sum())
+  net_rev = max(gross_rev - ret_amt, 0.0)
+
+  daily_rev = (
+      sub.groupby("_d")
+      .agg(
+          Gross_Revenue=("seller_paid_amount", "sum"),
+          Return_Amt=("_ret_amt", "sum"),
+          Orders_Created=("Unique_Order_Key", "nunique"),
+      )
+      .reset_index()
+      .rename(columns={"_d": "Date"})
+  )
+  disp_by_d = (
+      sub[d_mask]
+      .groupby("_d")["Unique_Order_Key"]
+      .nunique()
+      .rename("Orders_Dispatched")
+  )
+  del_by_d = (
+      sub[deliv_m]
+      .groupby("_d")["Unique_Order_Key"]
+      .nunique()
+      .rename("Delivered_Orders")
+  )
+  ret_by_d = (
+      sub[ret_rto_m]
+      .groupby("_d")["Unique_Order_Key"]
+      .nunique()
+      .rename("Return_RTO_Orders")
+  )
+
+  daily = (
+      daily_rev.merge(disp_by_d, left_on="Date", right_index=True, how="left")
+      .merge(del_by_d, left_on="Date", right_index=True, how="left")
+      .merge(ret_by_d, left_on="Date", right_index=True, how="left")
+  )
+  for col_z in ["Orders_Dispatched", "Delivered_Orders", "Return_RTO_Orders"]:
+    daily[col_z] = daily[col_z].fillna(0).astype(int)
+  daily["Net_Revenue"] = np.maximum(
+      daily["Gross_Revenue"] - daily["Return_Amt"], 0.0
+  )
+  daily["Channel"] = "Myntra"
+  daily = daily[[
+      "Date",
+      "Channel",
+      "Gross_Revenue",
+      "Net_Revenue",
+      "Orders_Created",
+      "Orders_Dispatched",
+      "Delivered_Orders",
+      "Return_RTO_Orders",
+  ]]
+
+  rto_cnt = int(sub[rto_m]["Unique_Order_Key"].nunique()) if rto_m.any() else 0
+  cret_cnt = (
+      int(sub[cret_m]["Unique_Order_Key"].nunique()) if cret_m.any() else 0
+  )
+  ex_cnt = int(sub[ex_mask]["Unique_Order_Key"].nunique()) if ex_mask.any() else 0
+
+  return {
+      "channel": "Myntra",
+      "gross_rev": gross_rev,
+      "net_rev": net_rev,
+      "return_amt": ret_amt,
+      "orders_created": int(sub["Unique_Order_Key"].nunique()),
+      "orders_dispatched": (
+          int(sub[d_mask]["Unique_Order_Key"].nunique()) if d_mask.any() else 0
+      ),
+      "delivered_orders": (
+          int(sub[deliv_m]["Unique_Order_Key"].nunique()) if deliv_m.any() else 0
+      ),
+      "rto_return_orders": rto_cnt + cret_cnt,
+      "exchange_orders": ex_cnt,
+      "daily": daily,
+  }
+
+
+def _compute_nykaa_window_summary(
+    df_nykaa: pd.DataFrame,
+    start_date: datetime.date,
+    end_date: datetime.date,
+):
+  """Compute Nykaa totals & daily series using exact Nykaa non-cancelled & RTO/return logic."""
+  empty_daily = pd.DataFrame(
+      columns=[
+          "Date",
+          "Channel",
+          "Gross_Revenue",
+          "Net_Revenue",
+          "Orders_Created",
+          "Orders_Dispatched",
+          "Delivered_Orders",
+          "Return_RTO_Orders",
+      ]
+  )
+  empty_res = {
+      "channel": "Nykaa",
+      "gross_rev": 0.0,
+      "net_rev": 0.0,
+      "return_amt": 0.0,
+      "orders_created": 0,
+      "orders_dispatched": 0,
+      "delivered_orders": 0,
+      "rto_return_orders": 0,
+      "exchange_orders": 0,
+      "daily": empty_daily,
+  }
+  if df_nykaa is None or df_nykaa.empty:
+    return empty_res
+
+  sub = df_nykaa[
+      (df_nykaa["Order_Date_dt"].dt.date >= start_date)
+      & (df_nykaa["Order_Date_dt"].dt.date <= end_date)
+  ].copy()
+  if sub.empty:
+    return empty_res
+
+  st_l = sub["Status_Lower"]
+  nc_m = st_l != "cancelled"
+  ex_m = st_l.str.contains("exchange", na=False)
+  rto_m = (~ex_m) & st_l.str.contains("rto", na=False)
+  ret_m = (~ex_m) & (~rto_m) & st_l.str.contains("return", na=False)
+  ret_rto_m = rto_m | ret_m
+  deliv_m = st_l == "delivered"
+
+  # Dispatched on Nykaa: shipped, delivered, in-transit, RTO, return, or exchange (excludes cancelled / pending)
+  disp_m = nc_m & (
+      deliv_m
+      | st_l.str.contains("ship|transit|dispat", na=False)
+      | ret_rto_m
+      | ex_m
+  )
+
+  sub["_d"] = sub["Order_Date_dt"].dt.date
+  sub["_gross_amt"] = np.where(nc_m, sub["Line Amount"], 0.0)
+  sub["_ret_amt"] = np.where(ret_rto_m, sub["Line Amount"], 0.0)
+
+  gross_rev = float(sub["_gross_amt"].sum())
+  ret_amt = float(sub["_ret_amt"].sum())
+  net_rev = max(gross_rev - ret_amt, 0.0)
+
+  daily_base = (
+      sub.groupby("_d")
+      .agg(
+          Gross_Revenue=("_gross_amt", "sum"),
+          Return_Amt=("_ret_amt", "sum"),
+          Orders_Created=("Order_Key", "nunique"),
+      )
+      .reset_index()
+      .rename(columns={"_d": "Date"})
+  )
+  disp_by_d = (
+      sub[disp_m]
+      .groupby("_d")["Order_Key"]
+      .nunique()
+      .rename("Orders_Dispatched")
+  )
+  del_by_d = (
+      sub[deliv_m]
+      .groupby("_d")["Order_Key"]
+      .nunique()
+      .rename("Delivered_Orders")
+  )
+  ret_by_d = (
+      sub[ret_rto_m]
+      .groupby("_d")["Order_Key"]
+      .nunique()
+      .rename("Return_RTO_Orders")
+  )
+
+  daily = (
+      daily_base.merge(disp_by_d, left_on="Date", right_index=True, how="left")
+      .merge(del_by_d, left_on="Date", right_index=True, how="left")
+      .merge(ret_by_d, left_on="Date", right_index=True, how="left")
+  )
+  for col_z in ["Orders_Dispatched", "Delivered_Orders", "Return_RTO_Orders"]:
+    daily[col_z] = daily[col_z].fillna(0).astype(int)
+  daily["Net_Revenue"] = np.maximum(
+      daily["Gross_Revenue"] - daily["Return_Amt"], 0.0
+  )
+  daily["Channel"] = "Nykaa"
+  daily = daily[[
+      "Date",
+      "Channel",
+      "Gross_Revenue",
+      "Net_Revenue",
+      "Orders_Created",
+      "Orders_Dispatched",
+      "Delivered_Orders",
+      "Return_RTO_Orders",
+  ]]
+
+  rto_cnt = int(sub[rto_m]["Order_Key"].nunique()) if rto_m.any() else 0
+  ret_cnt = int(sub[ret_m]["Order_Key"].nunique()) if ret_m.any() else 0
+  ex_cnt = int(sub[ex_m]["Order_Key"].nunique()) if ex_m.any() else 0
+
+  return {
+      "channel": "Nykaa",
+      "gross_rev": gross_rev,
+      "net_rev": net_rev,
+      "return_amt": ret_amt,
+      "orders_created": int(sub["Order_Key"].nunique()),
+      "orders_dispatched": (
+          int(sub[disp_m]["Order_Key"].nunique()) if disp_m.any() else 0
+      ),
+      "delivered_orders": (
+          int(sub[deliv_m]["Order_Key"].nunique()) if deliv_m.any() else 0
+      ),
+      "rto_return_orders": rto_cnt + ret_cnt,
+      "exchange_orders": ex_cnt,
+      "daily": daily,
+  }
+
+
+# ==============================================================================
+# 4C. CUSTOMER COHORT MATRIX BUILDER (INFORMATIVE BOTTOM SECTION)
 # ==============================================================================
 def _detect_customer_key(df: pd.DataFrame):
   """Detect the best customer identifier column in orders data."""
@@ -1531,7 +2049,9 @@ def _render_customer_cohort_matrix(orders_df: pd.DataFrame, max_months: int = 8)
 
   cdf = orders_df.dropna(subset=["_dt"]).copy()
   cdf["_cust"] = cdf[cust_col].fillna("").astype(str).str.strip()
-  cdf = cdf[~cdf["_cust"].str.lower().isin(["", "nan", "none", "guest", "unknown"])].copy()
+  cdf = cdf[
+      ~cdf["_cust"].str.lower().isin(["", "nan", "none", "guest", "unknown"])
+  ].copy()
   if cdf.empty:
     st.info("No valid customer records found for cohort analysis.")
     _html("</div>")
@@ -1581,7 +2101,9 @@ def _render_customer_cohort_matrix(orders_df: pd.DataFrame, max_months: int = 8)
   all_cohorts_row = {}
   for m_i in range(num_cols):
     col_vals = pct_matrix[m_i].dropna()
-    all_cohorts_row[m_i] = float(col_vals.mean()) if not col_vals.empty else np.nan
+    all_cohorts_row[m_i] = (
+        float(col_vals.mean()) if not col_vals.empty else np.nan
+    )
 
   def _fmt_pct(val):
     if pd.isna(val):
@@ -1600,7 +2122,10 @@ def _render_customer_cohort_matrix(orders_df: pd.DataFrame, max_months: int = 8)
     g = int(round(228 + ratio * (47 - 228)))
     b = int(round(250 + ratio * (158 - 250)))
     txt_color = "#FFFFFF" if ratio >= 0.62 else "#0F172A"
-    return f"background-color: rgb({r},{g},{b}); color: {txt_color}; font-weight: 600;"
+    return (
+        f"background-color: rgb({r},{g},{b}); color: {txt_color}; font-weight:"
+        " 600;"
+    )
 
   max_cell_val = float(pct_matrix.max().max()) if not pct_matrix.empty else 1.0
   if pd.isna(max_cell_val) or max_cell_val <= 0:
@@ -1613,7 +2138,9 @@ def _render_customer_cohort_matrix(orders_df: pd.DataFrame, max_months: int = 8)
   ]
   for mc in month_cols:
     th_cells.append(
-        f'<th style="text-align:center; padding:10px 10px; color:#334155; font-weight:600; font-size:13px; border-bottom:1px solid #E2E8F0;">{mc}</th>'
+        f'<th style="text-align:center; padding:10px 10px; color:#334155;'
+        " font-weight:600; font-size:13px; border-bottom:1px solid"
+        f' #E2E8F0;">{mc}</th>'
     )
 
   all_cells = [
@@ -1625,7 +2152,9 @@ def _render_customer_cohort_matrix(orders_df: pd.DataFrame, max_months: int = 8)
     v = all_cohorts_row.get(m_i, np.nan)
     lbl = _fmt_pct(v)
     all_cells.append(
-        f'<td style="text-align:center; padding:12px 10px; font-weight:800; color:#0F172A; font-size:13px; border-bottom:1px solid #E2E8F0;">{lbl}</td>'
+        '<td style="text-align:center; padding:12px 10px; font-weight:800;'
+        " color:#0F172A; font-size:13px; border-bottom:1px solid"
+        f' #E2E8F0;">{lbl}</td>'
     )
 
   body_rows_html = []
@@ -1636,7 +2165,9 @@ def _render_customer_cohort_matrix(orders_df: pd.DataFrame, max_months: int = 8)
     if 1 in pct_matrix.columns and not pd.isna(pct_matrix.loc[c_ym, 1]):
       m1_rates.append(float(pct_matrix.loc[c_ym, 1]))
     tds = [
-        f'<td style="text-align:left; padding:6px 14px; color:#1E293B; font-size:13px; white-space:nowrap;"><b>{c_lbl}</b> <span style="color:#64748B; font-size:11.5px;">({c_sz:,})</span></td>'
+        '<td style="text-align:left; padding:6px 14px; color:#1E293B;'
+        f' font-size:13px; white-space:nowrap;"><b>{c_lbl}</b> <span'
+        f' style="color:#64748B; font-size:11.5px;">({c_sz:,})</span></td>'
     ]
     for m_i in range(num_cols):
       val = pct_matrix.loc[c_ym, m_i]
@@ -1655,7 +2186,8 @@ def _render_customer_cohort_matrix(orders_df: pd.DataFrame, max_months: int = 8)
         )
         tds.append(
             f'<td style="padding:3px; text-align:center;" title="{tip}">'
-            f'<div style="{st_css} border-radius:6px; padding:10px 8px; font-size:12.5px; min-width:74px;">{lbl}</div>'
+            f'<div style="{st_css} border-radius:6px; padding:10px 8px;'
+            f' font-size:12.5px; min-width:74px;">{lbl}</div>'
             "</td>"
         )
     body_rows_html.append("<tr>" + "".join(tds) + "</tr>")
@@ -1683,9 +2215,10 @@ def _render_customer_cohort_matrix(orders_df: pd.DataFrame, max_months: int = 8)
 
 
 # ==============================================================================
-# 5. CONNECT GITHUB FILES & INDIVIDUAL PAGE NAVIGATION
+# 5. CONNECT GITHUB FILES & INDIVIDUAL + COMBINED PAGE NAVIGATION
 # ==============================================================================
 DASHBOARD_PAGES = [
+    "🌐 All Channels Combined",
     "📊 Daily Analysis",
     "👗 Shopify Analysis",
     "🔮 Shopify Forecast",
@@ -1705,10 +2238,10 @@ with st.sidebar:
       st.markdown("### ARTH LIFE")
   else:
     st.markdown("### 📊 ARTH LIFE")
-  st.caption("GitHub Connected • Individual Pages")
+  st.caption("GitHub Connected • Omnichannel Hub")
 
   sb_page = st.radio(
-      "🎯 Individual Dashboard Page",
+      "🎯 Select Dashboard View",
       options=DASHBOARD_PAGES,
       index=DASHBOARD_PAGES.index(st.session_state["active_page"]),
       key="sidebar_page_radio",
@@ -1762,7 +2295,7 @@ nykaa_src, nykaa_status = _resolve_source(
 with st.sidebar:
   st.divider()
   st.markdown("#### 🔗 Connection Status")
-  st.caption(f"• Model: **{model_status}**")
+  st.caption(f"• Shopify Model: **{model_status}**")
   st.caption(f"• Myntra: **{myntra_status}**")
   st.caption(f"• Nykaa: **{nykaa_status}**")
 
@@ -1770,8 +2303,8 @@ _html("""
 <div class="hub-topbar">
     <div class="hub-brand-row">
         <div>
-            <div class="hub-brand-title">ARTH LIFE Kids Fashion — Individual Dashboard View</div>
-            <div class="hub-brand-sub">Connected to Myntra_Consolidated_Orders.xlsx & OrderExport (16).xls</div>
+            <div class="hub-brand-title">ARTH LIFE Kids Fashion — Omnichannel & Channel Analytics Hub</div>
+            <div class="hub-brand-sub">Unified Shopify + Myntra + Nykaa Intelligence with Channel-Specific Revenue & Dispatch Logic</div>
         </div>
         <div class="hub-status-badge">🔗 GitHub Connected</div>
     </div>
@@ -1781,7 +2314,7 @@ _html("""
 top_nav1, top_nav2 = st.columns([4.4, 0.6])
 with top_nav1:
   chosen_page = st.radio(
-      "Select Individual Dashboard",
+      "Select Dashboard View",
       options=DASHBOARD_PAGES,
       index=DASHBOARD_PAGES.index(st.session_state["active_page"]),
       horizontal=True,
@@ -1793,6 +2326,697 @@ with top_nav2:
   if st.button("🚪 Logout", key="top_logout_btn", use_container_width=True):
     st.session_state["authenticated"] = False
     st.rerun()
+
+
+# ==============================================================================
+# 5B. NEW PAGE 0: ALL CHANNELS COMBINED (SHOPIFY + MYNTRA + NYKAA)
+# ==============================================================================
+def render_combined_channels_page():
+  """Combine Shopify, Myntra & Nykaa preserving each channel's exact business logic."""
+  df_orders, df_disp, df_rev = (
+      load_model_excel(model_src)
+      if model_src is not None
+      else (pd.DataFrame(), pd.DataFrame(), pd.DataFrame())
+  )
+  df_myntra, _ = (
+      load_myntra_data(myntra_src)
+      if myntra_src is not None
+      else (pd.DataFrame(), [])
+  )
+  df_nykaa = (
+      load_nykaa_data(nykaa_src) if nykaa_src is not None else pd.DataFrame()
+  )
+
+  date_bounds = []
+  if not df_orders.empty and "Order_Date_dt" in df_orders.columns:
+    s_dt = df_orders["Order_Date_dt"].dropna()
+    if not s_dt.empty:
+      date_bounds.extend([s_dt.min().date(), s_dt.max().date()])
+  if not df_myntra.empty and "order_date_dt" in df_myntra.columns:
+    m_dt = df_myntra["order_date_dt"].dropna()
+    if not m_dt.empty:
+      date_bounds.extend([m_dt.min().date(), m_dt.max().date()])
+  if not df_nykaa.empty and "Order_Date_dt" in df_nykaa.columns:
+    n_dt = df_nykaa["Order_Date_dt"].dropna()
+    if not n_dt.empty:
+      date_bounds.extend([n_dt.min().date(), n_dt.max().date()])
+
+  if not date_bounds:
+    st.warning(
+        "No connected data found across Shopify, Myntra, or Nykaa. Please"
+        " check GitHub files or upload files in the sidebar."
+    )
+    return
+
+  min_d = min(date_bounds)
+  max_d = max(date_bounds)
+
+  all_months_series = pd.Series(dtype="period[M]")
+  for d_s in [
+      df_orders.get("Order_Date_dt", pd.Series(dtype="datetime64[ns]")),
+      df_myntra.get("order_date_dt", pd.Series(dtype="datetime64[ns]")),
+      df_nykaa.get("Order_Date_dt", pd.Series(dtype="datetime64[ns]")),
+  ]:
+    if d_s is not None and not d_s.dropna().empty:
+      all_months_series = pd.concat(
+          [all_months_series, d_s.dropna().dt.to_period("M")]
+      )
+
+  avail_months_comb = sorted(
+      all_months_series.astype(str).unique().tolist(), reverse=True
+  )
+  latest_m_comb = avail_months_series.max().strftime("%Y-%m")
+  def_end_comb = _resolve_default_latest_date(min_d, max_d)
+  def_start_comb, _ = _month_bounds(latest_m_comb, min_d, def_end_comb)
+  _sync_refresh_dates("comb", min_d, max_d, def_start_comb, def_end_comb)
+
+  disp_c_start = min(
+      max(st.session_state.get("comb_start_date", def_start_comb), min_d), max_d
+  )
+  disp_c_end = min(
+      max(st.session_state.get("comb_end_date", def_end_comb), min_d), max_d
+  )
+
+  _html(f"""
+    <div class="exec-banner combined">
+        <div class="exec-banner-left">
+            {LOGO_BANNER_HTML}
+            <div>
+                <div class="exec-title">ARTH LIFE Kids Fashion — Omnichannel Executive Hub</div>
+                <div class="exec-sub">Combined Shopify + Myntra + Nykaa • Each Channel Calculated with Its Exact Native Revenue, Return & Dispatch Logic</div>
+            </div>
+        </div>
+        <div class="exec-pill">🌐 Combined Window: {disp_c_start.strftime('%d %b %Y')} — {disp_c_end.strftime('%d %b %Y')}</div>
+    </div>
+    """)
+
+  f1, f2, f3, f4, f5 = st.columns([1.1, 1.0, 0.9, 0.9, 1.3])
+  with f1:
+    sel_m_comb = st.selectbox(
+        "🗓️ Month-wise Filter",
+        options=["Latest Month (" + latest_m_comb + ")"]
+        + avail_months_comb
+        + ["All Available Dates"],
+        index=0,
+        key="comb_month_sel",
+    )
+  with f2:
+    preset_comb = st.selectbox(
+        "📅 Quick Preset",
+        [
+            "Month / Latest",
+            "Last 7 Days",
+            "Last 30 Days",
+            "All Available Dates",
+        ],
+        index=0,
+        key="comb_preset",
+    )
+
+  if preset_comb == "Last 7 Days":
+    p_e = max_d
+    p_s = max(min_d, max_d - datetime.timedelta(days=6))
+  elif preset_comb == "Last 30 Days":
+    p_e = max_d
+    p_s = max(min_d, max_d - datetime.timedelta(days=29))
+  elif (
+      preset_comb == "All Available Dates"
+      or sel_m_comb == "All Available Dates"
+  ):
+    p_s, p_e = min_d, max_d
+  else:
+    chosen_m = (
+        latest_m_comb if sel_m_comb.startswith("Latest Month") else sel_m_comb
+    )
+    p_s, p_e = _month_bounds(chosen_m, min_d, max_d)
+
+  if st.session_state.get("_comb_last_choice") != (sel_m_comb, preset_comb):
+    st.session_state["_comb_last_choice"] = (sel_m_comb, preset_comb)
+    st.session_state["comb_start_date"] = p_s
+    st.session_state["comb_end_date"] = p_e
+    st.rerun()
+
+  with f3:
+    start_date = st.date_input(
+        "📅 Start Date",
+        min_value=min_d,
+        max_value=max_d,
+        key="comb_start_date",
+    )
+  with f4:
+    end_date = st.date_input(
+        "📅 End Date", min_value=min_d, max_value=max_d, key="comb_end_date"
+    )
+  with f5:
+    sel_channels = st.multiselect(
+        "🏪 Active Channels",
+        options=["Shopify", "Myntra", "Nykaa"],
+        default=["Shopify", "Myntra", "Nykaa"],
+        key="comb_channels_sel",
+    )
+
+  if not sel_channels:
+    sel_channels = ["Shopify", "Myntra", "Nykaa"]
+
+  if start_date > end_date:
+    st.error("Start Date must be on or before End Date.")
+    return
+
+  # Current window per-channel calculations (each with its exact native logic)
+  cur_map = {
+      "Shopify": _compute_shopify_window_summary(
+          df_orders, df_disp, df_rev, start_date, end_date
+      ),
+      "Myntra": _compute_myntra_window_summary(df_myntra, start_date, end_date),
+      "Nykaa": _compute_nykaa_window_summary(df_nykaa, start_date, end_date),
+  }
+
+  # Previous equal-length window for period-over-period comparison
+  span_days = max((end_date - start_date).days + 1, 1)
+  prev_end = start_date - datetime.timedelta(days=1)
+  prev_start = prev_end - datetime.timedelta(days=span_days - 1)
+  prv_map = {
+      "Shopify": _compute_shopify_window_summary(
+          df_orders, df_disp, df_rev, prev_start, prev_end
+      ),
+      "Myntra": _compute_myntra_window_summary(df_myntra, prev_start, prev_end),
+      "Nykaa": _compute_nykaa_window_summary(df_nykaa, prev_start, prev_end),
+  }
+
+  active_cur = [cur_map[ch] for ch in sel_channels]
+  active_prv = [prv_map[ch] for ch in sel_channels]
+
+  tot_gross_rev = sum(x["gross_rev"] for x in active_cur)
+  tot_net_rev = sum(x["net_rev"] for x in active_cur)
+  tot_ret_amt = sum(x["return_amt"] for x in active_cur)
+  tot_ord_created = sum(x["orders_created"] for x in active_cur)
+  tot_ord_dispatched = sum(x["orders_dispatched"] for x in active_cur)
+  tot_ord_delivered = sum(x["delivered_orders"] for x in active_cur)
+  tot_rto_ret_ord = sum(x["rto_return_orders"] for x in active_cur)
+  tot_exch_ord = sum(x["exchange_orders"] for x in active_cur)
+
+  prv_gross_rev = sum(x["gross_rev"] for x in active_prv)
+  prv_net_rev = sum(x["net_rev"] for x in active_prv)
+  prv_ord_created = sum(x["orders_created"] for x in active_prv)
+  prv_ord_dispatched = sum(x["orders_dispatched"] for x in active_prv)
+
+  net_retention_pct = (
+      (tot_net_rev / tot_gross_rev * 100.0) if tot_gross_rev > 0 else 0.0
+  )
+  dispatch_rate_pct = (
+      (tot_ord_dispatched / tot_ord_created * 100.0)
+      if tot_ord_created > 0
+      else 0.0
+  )
+  combined_aov = tot_gross_rev / tot_ord_created if tot_ord_created > 0 else 0.0
+
+  # Executive KPI Row (5 Cards)
+  k1, k2, k3, k4, k5 = st.columns(5)
+  with k1:
+    _html(f"""
+        <div class="kpi-card">
+            <div>
+                <div class="kpi-lbl">Combined Gross Revenue</div>
+                <div class="kpi-val">₹{tot_gross_rev:,.2f}</div>
+                <span class="kpi-tag" style="background:#EEF2FF; color:#4F46E5;">{_fmt_period_delta(tot_gross_rev, prv_gross_rev, is_currency=True)}</span>
+            </div>
+            <div class="kpi-ico" style="background:#EEF2FF;">💰</div>
+        </div>
+        """)
+  with k2:
+    _html(f"""
+        <div class="kpi-card">
+            <div>
+                <div class="kpi-lbl">Combined Net Revenue</div>
+                <div class="kpi-val">₹{tot_net_rev:,.2f}</div>
+                <span class="kpi-tag" style="background:#ECFDF5; color:#059669;">{net_retention_pct:.1f}% Retained · {_fmt_period_delta(tot_net_rev, prv_net_rev, is_currency=True)}</span>
+            </div>
+            <div class="kpi-ico" style="background:#ECFDF5;">📈</div>
+        </div>
+        """)
+  with k3:
+    _html(f"""
+        <div class="kpi-card">
+            <div>
+                <div class="kpi-lbl">Total Orders Created</div>
+                <div class="kpi-val">{tot_ord_created:,}</div>
+                <span class="kpi-tag" style="background:#F5F3FF; color:#7C3AED;">{_fmt_period_delta(tot_ord_created, prv_ord_created)} · AOV: ₹{combined_aov:,.0f}</span>
+            </div>
+            <div class="kpi-ico" style="background:#F5F3FF;">🛍️</div>
+        </div>
+        """)
+  with k4:
+    _html(f"""
+        <div class="kpi-card">
+            <div>
+                <div class="kpi-lbl">Total Orders Dispatched</div>
+                <div class="kpi-val">{tot_ord_dispatched:,}</div>
+                <span class="kpi-tag" style="background:#ECFEFF; color:#0891B2;">{dispatch_rate_pct:.1f}% Dispatch Rate · {_fmt_period_delta(tot_ord_dispatched, prv_ord_dispatched)}</span>
+            </div>
+            <div class="kpi-ico" style="background:#ECFEFF;">📦</div>
+        </div>
+        """)
+  with k5:
+    _html(f"""
+        <div class="kpi-card">
+            <div>
+                <div class="kpi-lbl">Delivered & Return Impact</div>
+                <div class="kpi-val">{tot_ord_delivered:,} Deliv</div>
+                <span class="kpi-tag" style="background:#FEF2F2; color:#DC2626;">RTO/Ret: {tot_rto_ret_ord:,} (₹{tot_ret_amt:,.0f}) · Exch: {tot_exch_ord:,}</span>
+            </div>
+            <div class="kpi-ico" style="background:#FEF2F2;">🚚</div>
+        </div>
+        """)
+
+  st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
+
+  # Build daily combined dataframe across selected date bounds
+  all_days_idx = pd.date_range(start=start_date, end=end_date, freq="D").date
+  daily_frames = [
+      x["daily"] for x in active_cur if x["daily"] is not None and not x["daily"].empty
+  ]
+  if daily_frames:
+    raw_daily_comb = pd.concat(daily_frames, ignore_index=True)
+    daily_agg = (
+        raw_daily_comb.groupby("Date")
+        .agg(
+            Gross_Revenue=("Gross_Revenue", "sum"),
+            Net_Revenue=("Net_Revenue", "sum"),
+            Orders_Created=("Orders_Created", "sum"),
+            Orders_Dispatched=("Orders_Dispatched", "sum"),
+            Delivered_Orders=("Delivered_Orders", "sum"),
+            Return_RTO_Orders=("Return_RTO_Orders", "sum"),
+        )
+        .reindex(all_days_idx, fill_value=0)
+        .reset_index()
+        .rename(columns={"index": "Date"})
+    )
+  else:
+    raw_daily_comb = pd.DataFrame()
+    daily_agg = pd.DataFrame({
+        "Date": all_days_idx,
+        "Gross_Revenue": 0.0,
+        "Net_Revenue": 0.0,
+        "Orders_Created": 0,
+        "Orders_Dispatched": 0,
+        "Delivered_Orders": 0,
+        "Return_RTO_Orders": 0,
+    })
+
+  daily_agg["Date_Label"] = pd.to_datetime(daily_agg["Date"]).dt.strftime(
+      "%d %b"
+  )
+  daily_agg["Retention_%"] = np.where(
+      daily_agg["Gross_Revenue"] > 0,
+      (daily_agg["Net_Revenue"] / daily_agg["Gross_Revenue"] * 100.0).round(1),
+      0.0,
+  )
+  daily_agg["Dispatch_%"] = np.where(
+      daily_agg["Orders_Created"] > 0,
+      (
+          daily_agg["Orders_Dispatched"] / daily_agg["Orders_Created"] * 100.0
+      ).round(1),
+      0.0,
+  )
+
+  # Channel summary table
+  ch_rows = []
+  for x in active_cur:
+    g_v = x["gross_rev"]
+    n_v = x["net_rev"]
+    c_o = x["orders_created"]
+    d_o = x["orders_dispatched"]
+    dl_o = x["delivered_orders"]
+    rt_o = x["rto_return_orders"]
+    ch_rows.append({
+        "Channel": x["channel"],
+        "Gross_Revenue_INR": round(g_v, 2),
+        "Return_RTO_Deduction_INR": round(x["return_amt"], 2),
+        "Net_Revenue_INR": round(n_v, 2),
+        "Net_Retention_%": round((n_v / g_v * 100.0) if g_v > 0 else 0.0, 1),
+        "Orders_Created": int(c_o),
+        "Orders_Dispatched": int(d_o),
+        "Dispatch_Rate_%": round((d_o / c_o * 100.0) if c_o > 0 else 0.0, 1),
+        "Delivered_Orders": int(dl_o),
+        "RTO_Return_Orders": int(rt_o),
+        "Exchange_Orders": int(x["exchange_orders"]),
+        "AOV_INR": round((g_v / c_o) if c_o > 0 else 0.0, 0),
+    })
+  ch_summary_df = pd.DataFrame(ch_rows)
+
+  # Executive Insight Callout
+  top_rev_row = ch_summary_df.sort_values(
+      "Net_Revenue_INR", ascending=False
+  ).iloc[0]
+  top_ord_row = ch_summary_df.sort_values(
+      "Orders_Created", ascending=False
+  ).iloc[0]
+  best_ret_row = ch_summary_df.sort_values(
+      "Net_Retention_%", ascending=False
+  ).iloc[0]
+
+  _html(f"""
+    <div class="viz-card">
+        <div class="card-title">💡 Omnichannel Executive Pulse ({start_date.strftime('%d %b %Y')} – {end_date.strftime('%d %b %Y')})</div>
+        <div style="font-size:13px; color:#1E293B; line-height:1.65;">
+            • <b>Top Net Revenue Driver:</b> <b>{top_rev_row['Channel']}</b> leads with <b>₹{top_rev_row['Net_Revenue_INR']:,.2f}</b> Net Revenue ({top_rev_row['Net_Revenue_INR']/max(tot_net_rev,1)*100:.1f}% of total net revenue).<br>
+            • <b>Highest Order Volume:</b> <b>{top_ord_row['Channel']}</b> generated <b>{int(top_ord_row['Orders_Created']):,}</b> created orders and <b>{int(top_ord_row['Orders_Dispatched']):,}</b> dispatches ({top_ord_row['Dispatch_Rate_%']:.1f}% dispatch rate).<br>
+            • <b>Best Revenue Retention:</b> <b>{best_ret_row['Channel']}</b> retained <b>{best_ret_row['Net_Retention_%']:.1f}%</b> of gross revenue after channel-specific RTO & customer return deductions.
+        </div>
+    </div>
+    """)
+
+  # ============================================================================
+  # SECTION 1: GROSS REVENUE & NET REVENUE CHARTS
+  # ============================================================================
+  _html(f"""
+    <div class="sec-header-rev">
+        <div class="sec-title">💰 Section 1: Combined Gross Revenue vs. Net Revenue (Gross: ₹{tot_gross_rev:,.2f} | Net: ₹{tot_net_rev:,.2f})</div>
+        <div class="sec-sub">Daily Gross vs. Net Revenue Trend + Channel-Wise Gross & Net Revenue Breakdown (Native Channel Deduction Rules)</div>
+    </div>
+    """)
+
+  r_col1, r_col2 = st.columns([1.65, 1.15])
+  with r_col1:
+    _html(
+        '<div class="card-box"><div class="card-title">📊 Daily Combined Gross'
+        " Revenue vs. Net Revenue Trend</div>"
+    )
+    fig_gn = make_subplots(specs=[[{"secondary_y": True}]])
+    fig_gn.add_trace(
+        go.Bar(
+            x=daily_agg["Date_Label"],
+            y=daily_agg["Gross_Revenue"],
+            name="Gross Revenue (₹)",
+            marker=dict(color="#6366F1", cornerradius=5),
+            opacity=0.88,
+            hovertemplate="<b>%{x}</b><br>Gross Revenue: ₹%{y:,.2f}<extra></extra>",
+        ),
+        secondary_y=False,
+    )
+    fig_gn.add_trace(
+        go.Bar(
+            x=daily_agg["Date_Label"],
+            y=daily_agg["Net_Revenue"],
+            name="Net Revenue (₹)",
+            marker=dict(color="#10B981", cornerradius=5),
+            opacity=0.92,
+            hovertemplate="<b>%{x}</b><br>Net Revenue: ₹%{y:,.2f}<extra></extra>",
+        ),
+        secondary_y=False,
+    )
+    fig_gn.add_trace(
+        go.Scatter(
+            x=daily_agg["Date_Label"],
+            y=daily_agg["Retention_%"],
+            name="Net Retention %",
+            mode="lines+markers",
+            line=dict(color="#F59E0B", width=2.6, shape="spline"),
+            marker=dict(
+                size=6.5, color="#FFFFFF", line=dict(color="#F59E0B", width=2)
+            ),
+            hovertemplate="Net Retention: %{y:.1f}%<extra></extra>",
+        ),
+        secondary_y=True,
+    )
+    max_gn_y = max(float(daily_agg["Gross_Revenue"].max()) * 1.25, 100.0)
+    _style_fig(
+        fig_gn,
+        height=395,
+        margins=dict(l=14, r=14, t=36, b=55),
+        hovermode="x unified",
+    )
+    fig_gn.update_layout(barmode="group", bargap=0.22)
+    fig_gn.update_xaxes(tickangle=-45, nticks=18)
+    fig_gn.update_yaxes(
+        title_text="Revenue (₹)", range=[0, max_gn_y], secondary_y=False
+    )
+    fig_gn.update_yaxes(
+        title_text="Retention %",
+        range=[0, 120],
+        showgrid=False,
+        secondary_y=True,
+    )
+    st.plotly_chart(fig_gn, use_container_width=True, key="comb_daily_gn_chart")
+    _html("</div>")
+
+  with r_col2:
+    _html(
+        '<div class="card-box"><div class="card-title">🏪 Channel-Wise Gross'
+        " vs. Net Revenue</div>"
+    )
+    fig_ch_gn = go.Figure()
+    fig_ch_gn.add_trace(
+        go.Bar(
+            x=ch_summary_df["Channel"],
+            y=ch_summary_df["Gross_Revenue_INR"],
+            name="Gross Revenue (₹)",
+            marker=dict(color="#4F46E5", cornerradius=7),
+            text=[
+                f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
+                for v in ch_summary_df["Gross_Revenue_INR"]
+            ],
+            textposition="outside",
+            cliponaxis=False,
+        )
+    )
+    fig_ch_gn.add_trace(
+        go.Bar(
+            x=ch_summary_df["Channel"],
+            y=ch_summary_df["Net_Revenue_INR"],
+            name="Net Revenue (₹)",
+            marker=dict(color="#10B981", cornerradius=7),
+            text=[
+                f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
+                for v in ch_summary_df["Net_Revenue_INR"]
+            ],
+            textposition="outside",
+            cliponaxis=False,
+        )
+    )
+    max_ch_rev = max(float(ch_summary_df["Gross_Revenue_INR"].max()) * 1.28, 100.0)
+    _style_fig(
+        fig_ch_gn,
+        height=395,
+        margins=dict(l=12, r=12, t=36, b=30),
+        hovermode="x unified",
+    )
+    fig_ch_gn.update_layout(barmode="group", bargap=0.28)
+    fig_ch_gn.update_yaxes(range=[0, max_ch_rev])
+    st.plotly_chart(
+        fig_ch_gn, use_container_width=True, key="comb_ch_gn_chart"
+    )
+    _html("</div>")
+
+  # ============================================================================
+  # SECTION 2: TOTAL ORDERS CREATED & TOTAL ORDERS DISPATCHED CHARTS
+  # ============================================================================
+  _html(f"""
+    <div class="sec-header-ord">
+        <div class="sec-title">📦 Section 2: Total Orders Created vs. Total Orders Dispatched (Created: {tot_ord_created:,} | Dispatched: {tot_ord_dispatched:,})</div>
+        <div class="sec-sub">Daily Created vs. Dispatched Order Velocity & Channel-Wise Fulfillment Comparison</div>
+    </div>
+    """)
+
+  o_col1, o_col2 = st.columns([1.65, 1.15])
+  with o_col1:
+    _html(
+        '<div class="card-box"><div class="card-title">📅 Daily Total Orders'
+        " Created vs. Total Orders Dispatched</div>"
+    )
+    fig_od = make_subplots(specs=[[{"secondary_y": True}]])
+    fig_od.add_trace(
+        go.Bar(
+            x=daily_agg["Date_Label"],
+            y=daily_agg["Orders_Created"],
+            name="Orders Created",
+            marker=dict(color="#7C3AED", cornerradius=5),
+            opacity=0.88,
+            hovertemplate="<b>%{x}</b><br>Orders Created: %{y:,}<extra></extra>",
+        ),
+        secondary_y=False,
+    )
+    fig_od.add_trace(
+        go.Bar(
+            x=daily_agg["Date_Label"],
+            y=daily_agg["Orders_Dispatched"],
+            name="Orders Dispatched",
+            marker=dict(color="#0EA5E9", cornerradius=5),
+            opacity=0.92,
+            hovertemplate="<b>%{x}</b><br>Orders Dispatched: %{y:,}<extra></extra>",
+        ),
+        secondary_y=False,
+    )
+    fig_od.add_trace(
+        go.Scatter(
+            x=daily_agg["Date_Label"],
+            y=daily_agg["Dispatch_%"],
+            name="Dispatch Rate %",
+            mode="lines+markers",
+            line=dict(color="#EC4899", width=2.6, shape="spline"),
+            marker=dict(
+                size=6.5, color="#FFFFFF", line=dict(color="#EC4899", width=2)
+            ),
+            hovertemplate="Dispatch Rate: %{y:.1f}%<extra></extra>",
+        ),
+        secondary_y=True,
+    )
+    max_od_y = max(
+        float(
+            max(
+                daily_agg["Orders_Created"].max(),
+                daily_agg["Orders_Dispatched"].max(),
+            )
+        )
+        * 1.28,
+        5.0,
+    )
+    _style_fig(
+        fig_od,
+        height=395,
+        margins=dict(l=14, r=14, t=36, b=55),
+        hovermode="x unified",
+    )
+    fig_od.update_layout(barmode="group", bargap=0.22)
+    fig_od.update_xaxes(tickangle=-45, nticks=18)
+    fig_od.update_yaxes(
+        title_text="Unique Orders", range=[0, max_od_y], secondary_y=False
+    )
+    fig_od.update_yaxes(
+        title_text="Dispatch %",
+        range=[0, 125],
+        showgrid=False,
+        secondary_y=True,
+    )
+    st.plotly_chart(fig_od, use_container_width=True, key="comb_daily_od_chart")
+    _html("</div>")
+
+  with o_col2:
+    _html(
+        '<div class="card-box"><div class="card-title">🚚 Channel-Wise'
+        " Created, Dispatched & Delivered Orders</div>"
+    )
+    fig_ch_od = go.Figure()
+    fig_ch_od.add_trace(
+        go.Bar(
+            x=ch_summary_df["Channel"],
+            y=ch_summary_df["Orders_Created"],
+            name="Created",
+            marker=dict(color="#7C3AED", cornerradius=6),
+            text=ch_summary_df["Orders_Created"],
+            textposition="outside",
+            cliponaxis=False,
+        )
+    )
+    fig_ch_od.add_trace(
+        go.Bar(
+            x=ch_summary_df["Channel"],
+            y=ch_summary_df["Orders_Dispatched"],
+            name="Dispatched",
+            marker=dict(color="#0EA5E9", cornerradius=6),
+            text=ch_summary_df["Orders_Dispatched"],
+            textposition="outside",
+            cliponaxis=False,
+        )
+    )
+    fig_ch_od.add_trace(
+        go.Bar(
+            x=ch_summary_df["Channel"],
+            y=ch_summary_df["Delivered_Orders"],
+            name="Delivered",
+            marker=dict(color="#10B981", cornerradius=6),
+            text=ch_summary_df["Delivered_Orders"],
+            textposition="outside",
+            cliponaxis=False,
+        )
+    )
+    max_ch_ord = max(float(ch_summary_df["Orders_Created"].max()) * 1.28, 5.0)
+    _style_fig(
+        fig_ch_od,
+        height=395,
+        margins=dict(l=12, r=12, t=36, b=30),
+        hovermode="x unified",
+    )
+    fig_ch_od.update_layout(barmode="group", bargap=0.22)
+    fig_ch_od.update_yaxes(range=[0, max_ch_ord])
+    st.plotly_chart(
+        fig_ch_od, use_container_width=True, key="comb_ch_od_chart"
+    )
+    _html("</div>")
+
+  # ============================================================================
+  # SECTION 3: EXECUTIVE CHANNEL SHARE DONUTS & RECONCILIATION MATRIX
+  # ============================================================================
+  _html("""
+    <div class="sec-header-exch">
+        <div class="sec-title">🎯 Section 3: Omnichannel Mix, Retention Efficiency & Master Reconciliation</div>
+        <div class="sec-sub">Channel Contribution Shares (Net Revenue & Created Orders) + Channel-Wise Logic Reconciliation Table</div>
+    </div>
+    """)
+
+  d_col1, d_col2, d_col3 = st.columns([1.0, 1.0, 1.45])
+  ch_colors = ["#4F46E5", "#EC4899", "#F59E0B"]
+  with d_col1:
+    _html(
+        '<div class="card-box"><div class="card-title">🍩 Net Revenue Share'
+        " by Channel</div>"
+    )
+    if tot_net_rev > 0:
+      st.plotly_chart(
+          _make_donut_fig(
+              ch_summary_df["Channel"].tolist(),
+              ch_summary_df["Net_Revenue_INR"].tolist(),
+              ch_colors,
+              f"<b>₹{tot_net_rev/1e5:.2f}L</b><br>Net Rev",
+          ),
+          use_container_width=True,
+          key="comb_net_donut",
+      )
+    else:
+      st.info("No Net Revenue in selected window.")
+    _html("</div>")
+
+  with d_col2:
+    _html(
+        '<div class="card-box"><div class="card-title">🍩 Created Orders Share'
+        " by Channel</div>"
+    )
+    if tot_ord_created > 0:
+      st.plotly_chart(
+          _make_donut_fig(
+              ch_summary_df["Channel"].tolist(),
+              ch_summary_df["Orders_Created"].tolist(),
+              ch_colors,
+              f"<b>{tot_ord_created:,}</b><br>Orders",
+          ),
+          use_container_width=True,
+          key="comb_ord_donut",
+      )
+    else:
+      st.info("No Created Orders in selected window.")
+    _html("</div>")
+
+  with d_col3:
+    _html(
+        '<div class="card-box"><div class="card-title">📋 Channel-Wise Logic'
+        " & Reconciliation Summary</div>"
+    )
+    _safe_dataframe(
+        ch_summary_df, use_container_width=True, height=275, hide_index=True
+    )
+    daily_export_df = daily_agg.drop(columns=["Date_Label"]).copy()
+    st.download_button(
+        label="📊 Download Combined Omnichannel Report (Excel)",
+        data=_to_excel_bytes({
+            "Channel_Summary": ch_summary_df,
+            "Daily_Combined_Trend": daily_export_df,
+            "Daily_By_Channel": raw_daily_comb,
+        }),
+        file_name=f"arth_life_combined_channels_{start_date}_{end_date}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="dl_comb_excel",
+    )
+    _html("</div>")
 
 
 # ==============================================================================
@@ -1850,9 +3074,10 @@ def render_daily_page():
       f_orders["Financial_Status"].fillna("").astype(str).str.strip().str.lower()
   )
   valid_orders = f_orders[~fin_low.isin(["voided", "cancelled"])].copy()
-  dax_orders = f_orders[~fin_low.isin(["voided", "cancelled", "refunded"])].copy()
+  dax_orders = f_orders[
+      ~fin_low.isin(["voided", "cancelled", "refunded"])
+  ].copy()
 
-  # Orders created within the 7-day window (and up to selected_date)
   win_7d_orders = valid_orders[
       (valid_orders["_ord_d"] >= start_7d)
       & (valid_orders["_ord_d"] <= selected_date)
@@ -1868,7 +3093,6 @@ def render_daily_page():
   else:
     df_disp_c["_disp_d"] = pd.NaT
 
-  # Normalize carrier column (check Dispatch_Category and Carrier columns case-insensitively)
   car_col = _find_col(df_disp_c, ["Dispatch_Category", "Carrier"])
   if car_col:
     car_low = df_disp_c[car_col].fillna("").astype(str).str.strip().str.lower()
@@ -1884,7 +3108,6 @@ def render_daily_page():
   else:
     df_disp_c["_carrier_norm"] = "Other"
 
-  # Consider only dispatches for Order_IDs created in the 7-day window
   f_disp = df_disp_c[df_disp_c["Base_Order_ID"].isin(win_7d_oids)].copy()
   stat_str = (
       f_disp["Shipment_Status"].fillna("").astype(str).str.strip()
@@ -1895,7 +3118,6 @@ def render_daily_page():
       ~stat_str.isin(["CANCELLED", "Stop Booking/Delivery"])
   ].copy()
 
-  # Reverse / Exchange rows strictly for Order_IDs created in the 7-day window
   f_rev_id_col = None
   if not df_rev.empty:
     rev_c = df_rev.copy()
@@ -1918,11 +3140,15 @@ def render_daily_page():
   else:
     f_rev = pd.DataFrame(columns=["_base_oid", "_rev_d"])
 
-  latest_ym_val = f_orders[f_orders["_ord_d"] <= selected_date]["_ym"].dropna().max()
+  latest_ym_val = (
+      f_orders[f_orders["_ord_d"] <= selected_date]["_ym"].dropna().max()
+  )
   if pd.isna(latest_ym_val) or not latest_ym_val:
     latest_ym_val = f_orders["_ym"].dropna().max()
 
-  ful_str_dax = dax_orders["Fulfillment_Status"].fillna("").astype(str).str.strip()
+  ful_str_dax = (
+      dax_orders["Fulfillment_Status"].fillna("").astype(str).str.strip()
+  )
   latest_month_unful_df = dax_orders[
       (dax_orders["_ym"] == latest_ym_val)
       & (ful_str_dax.loc[dax_orders.index] == "Unfulfilled")
@@ -1969,7 +3195,8 @@ def render_daily_page():
   ful_day_cnt = len(
       set(
           valid_orders[
-              (valid_orders["_ord_d"] == selected_date) & (ful_low == "fulfilled")
+              (valid_orders["_ord_d"] == selected_date)
+              & (ful_low == "fulfilled")
           ]["Base_Order_ID"]
           .dropna()
           .astype(str)
@@ -1999,7 +3226,9 @@ def render_daily_page():
 
   disp_day_cnt = len(
       set(
-          valid_disp[valid_disp["Base_Order_ID"].isin(day_oids)]["Base_Order_ID"]
+          valid_disp[valid_disp["Base_Order_ID"].isin(day_oids)][
+              "Base_Order_ID"
+          ]
           .dropna()
           .astype(str)
       )
@@ -2011,7 +3240,9 @@ def render_daily_page():
   )
   disp_prev_cnt = len(
       set(
-          valid_disp[valid_disp["Base_Order_ID"].isin(prev_oids)]["Base_Order_ID"]
+          valid_disp[valid_disp["Base_Order_ID"].isin(prev_oids)][
+              "Base_Order_ID"
+          ]
           .dropna()
           .astype(str)
       )
@@ -2109,9 +3340,7 @@ def render_daily_page():
         ].nunique()
     )
     ex_k = (
-        int(
-            f_rev[f_rev[f_rev_id_col].isin(oids_k)][f_rev_id_col].nunique()
-        )
+        int(f_rev[f_rev[f_rev_id_col].isin(oids_k)][f_rev_id_col].nunique())
         if (not f_rev.empty and f_rev_id_col)
         else 0
     )
@@ -2616,8 +3845,9 @@ def render_daily_page():
     )
     rto_7d_df = f_disp[rto_mask].copy()
     rto_7d_df["_plot_d"] = rto_7d_df["Base_Order_ID"].map(
-        win_7d_orders.drop_duplicates("Base_Order_ID")
-        .set_index("Base_Order_ID")["_ord_d"]
+        win_7d_orders.drop_duplicates("Base_Order_ID").set_index(
+            "Base_Order_ID"
+        )["_ord_d"]
     )
     st_col_d = (
         _find_col(rto_7d_df, ["Shipment_Status", "Status"])
@@ -2713,8 +3943,8 @@ def render_daily_page():
       _html(
           f'<div class="viz-info"><b>7D RTO Full Records:</b>'
           f" <b>{len(rto_full_view):,}</b> rows"
-          f" ({int(rto_7d_df['Base_Order_ID'].nunique()):,} unique created orders)"
-          f" across <b>{len(rto_st_piv.columns)}</b> status(es).</div>"
+          f" ({int(rto_7d_df['Base_Order_ID'].nunique()):,} unique created"
+          f" orders) across <b>{len(rto_st_piv.columns)}</b> status(es).</div>"
       )
     else:
       empty_rto_df = pd.DataFrame(
@@ -2815,7 +4045,9 @@ def render_daily_page():
       other_ex_7d = [
           c
           for c in ex_7d_df.columns
-          if c not in prio_ex_7d and not c.startswith("_") and not c.endswith("_dt")
+          if c not in prio_ex_7d
+          and not c.startswith("_")
+          and not c.endswith("_dt")
       ]
       ex_full_cols = prio_ex_7d + other_ex_7d
       ex_sort_col = (
@@ -2864,7 +4096,9 @@ def render_daily_page():
           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
           key="dl_daily_ex_status_empty_xlsx",
       )
-      st.info("No exchange records for orders created in the selected 7-day window.")
+      st.info(
+          "No exchange records for orders created in the selected 7-day window."
+      )
     _html("</div>")
 
   _html(
@@ -2898,7 +4132,10 @@ def render_daily_page():
         df_disp_c["Base_Order_ID"].isin(all_valid_oids) & rto_all_mask
     ].copy()
     rto_m["YM"] = rto_m["Base_Order_ID"].map(ord_ym_map)
-    rto_m = rto_m[rto_m["YM"].notna() & (rto_m["YM"].dt.to_timestamp().dt.date <= selected_date)]
+    rto_m = rto_m[
+        rto_m["YM"].notna()
+        & (rto_m["YM"].dt.to_timestamp().dt.date <= selected_date)
+    ]
     mom_s = rto_m.groupby("YM")["Base_Order_ID"].nunique().tail(5)
     m_lbls = [p.strftime("%b") for p in mom_s.index]
     m_vals = mom_s.values
@@ -3068,7 +4305,6 @@ def render_shopify_page():
     st.error("Start Date must be on or before End Date.")
     return
 
-  # 1. Orders created in the selected period
   p_orders = df_orders[
       (df_orders["Order_Date_dt"].dt.date >= start_date)
       & (df_orders["Order_Date_dt"].dt.date <= end_date)
@@ -3086,7 +4322,6 @@ def render_shopify_page():
     p_orders[base_oid_col] = p_orders[base_oid_col].astype(str).str.strip()
   period_ids = set(p_orders[base_oid_col].dropna()) if base_oid_col else set()
 
-  # 2. Dispatches strictly for orders created in this period
   disp_base_col = _find_col(df_disp, ["Base_Order_ID", "Order_ID"])
   p_disp = (
       df_disp[
@@ -3230,7 +4465,6 @@ def render_shopify_page():
       else set()
   )
 
-  # 3. Exchanges / Reverse strictly for Order_IDs created in this period + Order_Created_Date column
   rev_base_col = (
       _find_col(df_rev, ["Base_Order_ID", "Order_ID"])
       if not df_rev.empty
@@ -3249,16 +4483,15 @@ def render_shopify_page():
     rev_work["_base_oid"] = rev_work[rev_base_col].astype(str).str.strip()
     p_rev_all = rev_work[rev_work["_base_oid"].isin(period_ids)].copy()
 
-    # Map Order_Date_dt from created orders and expose Order_Created_Date column
     ord_dt_map_shp = (
         p_orders.dropna(subset=["Order_Date_dt"])
         .drop_duplicates(subset=[base_oid_col])
         .set_index(base_oid_col)["Order_Date_dt"]
     )
     p_rev_all["_created_order_dt"] = p_rev_all["_base_oid"].map(ord_dt_map_shp)
-    p_rev_all["Order_Created_Date"] = p_rev_all["_created_order_dt"].dt.strftime(
-        "%Y-%m-%d"
-    )
+    p_rev_all["Order_Created_Date"] = p_rev_all[
+        "_created_order_dt"
+    ].dt.strftime("%Y-%m-%d")
 
     if rev_status_col:
       rev_st_upper = (
@@ -3350,7 +4583,9 @@ def render_shopify_page():
   deliv_cnt = len(del_oids)
   deliv_pct = (deliv_cnt / disp_cnt * 100) if disp_cnt > 0 else 0.0
 
-  rto_hub_parcels = int(p_disp["RTO_Pending_Hub"].sum()) if not p_disp.empty else 0
+  rto_hub_parcels = (
+      int(p_disp["RTO_Pending_Hub"].sum()) if not p_disp.empty else 0
+  )
   rto_hub_orders = len(rto_pending_hub_oids)
 
   k1, k2, k3, k4, k5 = st.columns(5)
@@ -3699,7 +4934,8 @@ def render_shopify_page():
     with m2:
       _html(
           '<div class="sub-kpi"><div><div class="sub-kpi-lbl">Total Return'
-          f' Amount</div><div class="sub-kpi-val">₹{tot_ret_amt:,.2f}</div></div><div'
+          ' Amount</div><div'
+          f' class="sub-kpi-val">₹{tot_ret_amt:,.2f}</div></div><div'
           ' class="sub-kpi-ico" style="background:#FFF1F2;">💸</div></div>'
       )
     with m3:
@@ -3711,7 +4947,8 @@ def render_shopify_page():
     with m4:
       _html(
           '<div class="sub-kpi"><div><div class="sub-kpi-lbl">Exchanged'
-          f' Cancelled</div><div class="sub-kpi-val">{canc_exch_cnt:,}</div></div><div'
+          ' Cancelled</div><div'
+          f' class="sub-kpi-val">{canc_exch_cnt:,}</div></div><div'
           ' class="sub-kpi-ico" style="background:#FCE7F3;">❌</div></div>'
       )
     with m5:
@@ -3942,7 +5179,10 @@ def render_shopify_page():
         if rev_status_col:
           ex_st_df = (
               p_rev_all.groupby(
-                  p_rev_all[rev_status_col].fillna("Unknown").astype(str).str.strip()
+                  p_rev_all[rev_status_col]
+                  .fillna("Unknown")
+                  .astype(str)
+                  .str.strip()
               )["_base_oid"]
               .nunique()
               .reset_index(name="Count")
@@ -3970,9 +5210,7 @@ def render_shopify_page():
             f" across {len(ex_st_df)} statuses (created orders).</div>"
         )
       else:
-        st.info(
-            "No Exchange records for orders created in selected period."
-        )
+        st.info("No Exchange records for orders created in selected period.")
       _html("</div>")
 
     with ex_c2:
@@ -4474,7 +5712,9 @@ def render_shopify_forecast_page():
     </div>
     """)
 
-  c_f1, c_f2, c_f3, c_f4, c_f5, c_f6 = st.columns([1.05, 0.95, 0.95, 0.9, 1.1, 0.85])
+  c_f1, c_f2, c_f3, c_f4, c_f5, c_f6 = st.columns(
+      [1.05, 0.95, 0.95, 0.9, 1.1, 0.85]
+  )
   with c_f1:
     sel_m_fc = st.selectbox(
         "🗓️ Month / Range",
@@ -4594,16 +5834,12 @@ def render_shopify_forecast_page():
   )
 
   cur_cod_cnt = (
-      int(
-          cur_uniq[cur_uniq["Payment_Category"] == "COD"][oid_col].nunique()
-      )
+      int(cur_uniq[cur_uniq["Payment_Category"] == "COD"][oid_col].nunique())
       if (not cur_uniq.empty and "Payment_Category" in cur_uniq.columns)
       else 0
   )
   prev_cod_cnt = (
-      int(
-          prev_uniq[prev_uniq["Payment_Category"] == "COD"][oid_col].nunique()
-      )
+      int(prev_uniq[prev_uniq["Payment_Category"] == "COD"][oid_col].nunique())
       if (not prev_uniq.empty and "Payment_Category" in prev_uniq.columns)
       else 0
   )
@@ -4725,8 +5961,7 @@ def render_shopify_forecast_page():
       sigma = min(sigma, baseline_level * 0.35)
       step_scale = np.sqrt(
           1.0
-          + np.arange(1, days_ahead + 1, dtype=float)
-          / max(len(recent_14), 1)
+          + np.arange(1, days_ahead + 1, dtype=float) / max(len(recent_14), 1)
       )
       margin = z_score * sigma * step_scale
       lower = np.maximum(preds * 0.35, preds - margin)
@@ -4746,7 +5981,9 @@ def render_shopify_forecast_page():
 
   pred_orders_total = float(np.sum(fc_orders))
   pred_rev_total = float(np.sum(fc_rev))
-  pred_aov = pred_rev_total / pred_orders_total if pred_orders_total > 0 else cur_aov
+  pred_aov = (
+      pred_rev_total / pred_orders_total if pred_orders_total > 0 else cur_aov
+  )
 
   k1, k2, k3, k4 = st.columns(4)
   with k1:
@@ -4814,10 +6051,10 @@ def render_shopify_forecast_page():
     <div class="viz-card">
         <div class="card-title">💡 Executive Forecast & Comparison Insights</div>
         <div style="font-size:13px; color:#1E293B; line-height:1.65;">
-- <b>Period Comparison ({range_start.strftime('%d %b')}–{range_end.strftime('%d %b')} vs {prev_start.strftime('%d %b')}–{prev_end.strftime('%d %b')}):</b>
+            • <b>Period Comparison ({range_start.strftime('%d %b')}–{range_end.strftime('%d %b')} vs {prev_start.strftime('%d %b')}–{prev_end.strftime('%d %b')}):</b>
               Revenue changed by <b>{rev_chg_pct:+.1f}%</b> and orders changed by <b>{ord_chg_pct:+.1f}%</b>, while AOV shifted from <b>₹{prev_aov:,.0f}</b> to <b>₹{cur_aov:,.0f}</b>.<br>
-- <b>Trend & Peak Window:</b> Recent 14-day revenue trajectory is <b>{trend_dir}</b> (<b>₹{rev_slope:+,.0f}/day</b> damped slope). Highest projected day in the forecast window is <b>{best_fc_day}</b> at <b>₹{best_fc_val:,.0f}</b>.<br>
-- <b>COD & Return Watchout:</b> Current COD share is <b>{cur_cod_share:.1f}%</b> (Prev: <b>{prev_cod_share:.1f}%</b>) and historical RTO rate is <b>{cur_rto_rate:.1f}%</b> (Prev RTO orders: <b>{prev_rto_cnt:,}</b>), implying ~<b>{expected_rto_in_fc:.0f}</b> potential RTO orders across the next {horizon_days} days.
+            • <b>Trend & Peak Window:</b> Recent 14-day revenue trajectory is <b>{trend_dir}</b> (<b>₹{rev_slope:+,.0f}/day</b> damped slope). Highest projected day in the forecast window is <b>{best_fc_day}</b> at <b>₹{best_fc_val:,.0f}</b>.<br>
+            • <b>COD & Return Watchout:</b> Current COD share is <b>{cur_cod_share:.1f}%</b> (Prev: <b>{prev_cod_share:.1f}%</b>) and historical RTO rate is <b>{cur_rto_rate:.1f}%</b> (Prev RTO orders: <b>{prev_rto_cnt:,}</b>), implying ~<b>{expected_rto_in_fc:.0f}</b> potential RTO orders across the next {horizon_days} days.
         </div>
     </div>
     """)
@@ -5794,9 +7031,7 @@ def render_myntra_page():
             f" Seller Value: <b>₹{cust_ret_seller_rev:,.0f}</b>.</div>"
         )
       else:
-        st.info(
-            "No day-wise RTO or Customer Return orders in selected period."
-        )
+        st.info("No day-wise RTO or Customer Return orders in selected period.")
       _html("</div>")
 
     _html(f"""
@@ -5957,9 +7192,7 @@ def render_myntra_page():
           go.Bar(
               x=art_df["Article_Clean"],
               y=art_df["Orders"],
-              marker=dict(
-                  color=art_palette[: len(art_df)], cornerradius=8
-              ),
+              marker=dict(color=art_palette[: len(art_df)], cornerradius=8),
               text=art_df["Orders"],
               textposition="outside",
               cliponaxis=False,
@@ -6268,7 +7501,9 @@ def render_nykaa_page():
 
   rto_ret_comb_cnt = rto_cnt + ret_cnt
   prv_rto_ret_comb_cnt = prv_n["rto_cnt"] + prv_n["ret_cnt"]
-  rto_ret_pct = (rto_ret_comb_cnt / max(tot_ord, 1) * 100) if tot_ord > 0 else 0.0
+  rto_ret_pct = (
+      (rto_ret_comb_cnt / max(tot_ord, 1) * 100) if tot_ord > 0 else 0.0
+  )
   rto_only_pct = (rto_cnt / max(tot_ord, 1) * 100) if tot_ord > 0 else 0.0
   ret_only_pct = (ret_cnt / max(tot_ord, 1) * 100) if tot_ord > 0 else 0.0
   deliv_pct = (deliv_cnt / max(tot_ord, 1) * 100) if tot_ord > 0 else 0.0
@@ -6534,7 +7769,9 @@ def render_nykaa_page():
         """)
     r1, r2, r3 = st.columns(3)
     r1.metric("RTO Unique Orders", f"{rto_cnt:,}", f"₹{rto_amt:,.2f}")
-    r2.metric("Customer Returned Unique Orders", f"{ret_cnt:,}", f"₹{ret_amt:,.2f}")
+    r2.metric(
+        "Customer Returned Unique Orders", f"{ret_cnt:,}", f"₹{ret_amt:,.2f}"
+    )
     r3.metric("Cancelled Unique Orders", f"{canc_cnt:,}", f"₹{canc_amt:,.2f}")
 
     n_s1_l, n_s1_r = st.columns([1.05, 1.45])
@@ -6614,9 +7851,7 @@ def render_nykaa_page():
         )
         st.plotly_chart(fig_dnr, use_container_width=True, key="ny_s1_day_rr")
       else:
-        st.info(
-            "No day-wise RTO or Customer Return records in selected period."
-        )
+        st.info("No day-wise RTO or Customer Return records in selected period.")
       _html("</div>")
 
     _html("""
@@ -6634,9 +7869,9 @@ def render_nykaa_page():
 
     n_ctrl = non_canc_df.copy()
     n_ctrl["_is_rto"] = n_ctrl["Status_Lower"].str.contains("rto", na=False)
-    n_ctrl["_is_ret"] = (~n_ctrl["_is_rto"]) & n_ctrl["Status_Lower"].str.contains(
-        "return", na=False
-    )
+    n_ctrl["_is_ret"] = (~n_ctrl["_is_rto"]) & n_ctrl[
+        "Status_Lower"
+    ].str.contains("return", na=False)
     n_ctrl["_is_issue"] = n_ctrl["_is_rto"] | n_ctrl["_is_ret"]
 
     n_sku_grp = (
@@ -6711,7 +7946,8 @@ def render_nykaa_page():
           )
           _html(
               f'<div class="prod-row"><div class="prod-meta"><span>#{rank}'
-              f' &nbsp;{short_n}</span><span style="color:#DB2777;">₹{amt:,.0f}</span></div><div'
+              f' &nbsp;{short_n}</span><span'
+              f' style="color:#DB2777;">₹{amt:,.0f}</span></div><div'
               ' class="prod-track"><div class="prod-fill"'
               f' style="width:{pct:.1f}%;"></div></div></div>'
           )
@@ -6772,10 +8008,12 @@ def render_nykaa_page():
 
 
 # ==============================================================================
-# 10. INDIVIDUAL PAGE ROUTER
+# 10. INDIVIDUAL & COMBINED PAGE ROUTER
 # ==============================================================================
 page_now = st.session_state["active_page"]
-if page_now == "📊 Daily Analysis":
+if page_now == "🌐 All Channels Combined":
+  render_combined_channels_page()
+elif page_now == "📊 Daily Analysis":
   render_daily_page()
 elif page_now == "👗 Shopify Analysis":
   render_shopify_page()
