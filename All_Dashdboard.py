@@ -2103,6 +2103,102 @@ def _compute_nykaa_window_summary(
   }
 
 
+def _compute_exhibition_b2b_window_summary(
+    df_sales: pd.DataFrame,
+    sale_type: str,
+    start_date: datetime.date,
+    end_date: datetime.date,
+):
+  """Compute Exhibition or B2B totals & daily series for the All Channels Combined hub."""
+  empty_daily = pd.DataFrame(
+      columns=[
+          "Date",
+          "Channel",
+          "Gross_Revenue",
+          "Net_Revenue",
+          "Orders_Created",
+          "Orders_Dispatched",
+          "Delivered_Orders",
+          "Return_RTO_Orders",
+      ]
+  )
+  empty_res = {
+      "channel": sale_type,
+      "gross_rev": 0.0,
+      "net_rev": 0.0,
+      "return_amt": 0.0,
+      "orders_created": 0,
+      "orders_dispatched": 0,
+      "delivered_orders": 0,
+      "rto_return_orders": 0,
+      "exchange_orders": 0,
+      "daily": empty_daily,
+  }
+  if df_sales is None or df_sales.empty or "Date_dt" not in df_sales.columns:
+    return empty_res
+
+  sub = df_sales[
+      (df_sales["Sale_Type"] == sale_type)
+      & (df_sales["Date_dt"].dt.date >= start_date)
+      & (df_sales["Date_dt"].dt.date <= end_date)
+  ].copy()
+  if sub.empty:
+    return empty_res
+
+  sub["_d"] = sub["Date_dt"].dt.date
+  uid_s = (
+      sub["Unique_ID"].astype(str).str.strip()
+      if "Unique_ID" in sub.columns
+      else pd.Series([""] * len(sub), index=sub.index)
+  )
+  bill_s = sub["Bill_Or_Voucher_No"].astype(str).str.strip()
+  sub["_bill_key"] = np.where(
+      bill_s != "", uid_s + "|" + bill_s, sub.index.astype(str)
+  )
+
+  gross_rev = float(sub["Total_Amount"].sum())
+  net_rev = float(sub["Net_Revenue"].sum())
+  ord_cnt = int(sub["_bill_key"].nunique())
+
+  daily = (
+      sub.groupby("_d")
+      .agg(
+          Gross_Revenue=("Total_Amount", "sum"),
+          Net_Revenue=("Net_Revenue", "sum"),
+          Orders_Created=("_bill_key", "nunique"),
+      )
+      .reset_index()
+      .rename(columns={"_d": "Date"})
+  )
+  daily["Orders_Dispatched"] = daily["Orders_Created"].astype(int)
+  daily["Delivered_Orders"] = daily["Orders_Created"].astype(int)
+  daily["Return_RTO_Orders"] = 0
+  daily["Channel"] = sale_type
+  daily = daily[[
+      "Date",
+      "Channel",
+      "Gross_Revenue",
+      "Net_Revenue",
+      "Orders_Created",
+      "Orders_Dispatched",
+      "Delivered_Orders",
+      "Return_RTO_Orders",
+  ]]
+
+  return {
+      "channel": sale_type,
+      "gross_rev": gross_rev,
+      "net_rev": net_rev,
+      "return_amt": 0.0,
+      "orders_created": ord_cnt,
+      "orders_dispatched": ord_cnt,
+      "delivered_orders": ord_cnt,
+      "rto_return_orders": 0,
+      "exchange_orders": 0,
+      "daily": daily,
+  }
+
+
 # ==============================================================================
 # 4C. CUSTOMER COHORT MATRIX BUILDER (INFORMATIVE BOTTOM SECTION)
 # ==============================================================================
@@ -2422,7 +2518,7 @@ _html("""
     <div class="hub-brand-row">
         <div>
             <div class="hub-brand-title">ARTH LIFE Kids Fashion — Omnichannel & Channel Analytics Hub</div>
-            <div class="hub-brand-sub">Unified Shopify + Myntra + Nykaa Intelligence with Channel-Specific Revenue & Dispatch Logic</div>
+            <div class="hub-brand-sub">Unified Shopify + Myntra + Nykaa + Exhibition + B2B Intelligence with Channel-Specific Revenue & Dispatch Logic</div>
         </div>
         <div class="hub-status-badge">🔗 GitHub Connected</div>
     </div>
@@ -2447,10 +2543,10 @@ with top_nav2:
 
 
 # ==============================================================================
-# 5B. NEW PAGE 0: ALL CHANNELS COMBINED (SHOPIFY + MYNTRA + NYKAA)
+# 5B. NEW PAGE 0: ALL CHANNELS COMBINED (SHOPIFY + MYNTRA + NYKAA + EXHIBITION + B2B)
 # ==============================================================================
 def render_combined_channels_page():
-  """Combine Shopify, Myntra & Nykaa preserving each channel's exact business logic."""
+  """Combine Shopify, Myntra, Nykaa, Exhibition & B2B preserving each channel's exact business logic."""
   df_orders, df_disp, df_rev = (
       load_model_excel(model_src)
       if model_src is not None
@@ -2463,6 +2559,11 @@ def render_combined_channels_page():
   )
   df_nykaa = (
       load_nykaa_data(nykaa_src) if nykaa_src is not None else pd.DataFrame()
+  )
+  df_exhib_sales, df_exhib_exp, _ = (
+      load_exhibition_b2b_data(exhib_src)
+      if exhib_src is not None
+      else (pd.DataFrame(), pd.DataFrame(), pd.DataFrame())
   )
 
   date_bounds = []
@@ -2478,11 +2579,15 @@ def render_combined_channels_page():
     n_dt = df_nykaa["Order_Date_dt"].dropna()
     if not n_dt.empty:
       date_bounds.extend([n_dt.min().date(), n_dt.max().date()])
+  if not df_exhib_sales.empty and "Date_dt" in df_exhib_sales.columns:
+    e_dt = df_exhib_sales["Date_dt"].dropna()
+    if not e_dt.empty:
+      date_bounds.extend([e_dt.min().date(), e_dt.max().date()])
 
   if not date_bounds:
     st.warning(
-        "No connected data found across Shopify, Myntra, or Nykaa. Please"
-        " check GitHub files or upload files in the sidebar."
+        "No connected data found across Shopify, Myntra, Nykaa, Exhibition, or"
+        " B2B. Please check GitHub files or upload files in the sidebar."
     )
     return
 
@@ -2494,6 +2599,7 @@ def render_combined_channels_page():
       df_orders.get("Order_Date_dt", pd.Series(dtype="datetime64[ns]")),
       df_myntra.get("order_date_dt", pd.Series(dtype="datetime64[ns]")),
       df_nykaa.get("Order_Date_dt", pd.Series(dtype="datetime64[ns]")),
+      df_exhib_sales.get("Date_dt", pd.Series(dtype="datetime64[ns]")),
   ]:
     if d_s is not None and not d_s.dropna().empty:
       all_months_series = pd.concat(
@@ -2523,7 +2629,7 @@ def render_combined_channels_page():
             {LOGO_BANNER_HTML}
             <div>
                 <div class="exec-title">ARTH LIFE Kids Fashion — Omnichannel Executive Hub</div>
-                <div class="exec-sub">Combined Shopify + Myntra + Nykaa • Each Channel Calculated with Its Exact Native Revenue, Return & Dispatch Logic</div>
+                <div class="exec-sub">Combined Shopify + Myntra + Nykaa + Exhibition + B2B • Each Channel Calculated with Its Exact Native Revenue, Return & Dispatch Logic</div>
             </div>
         </div>
         <div class="exec-pill">🌐 Combined Window: {disp_c_start.strftime('%d %b %Y')} — {disp_c_end.strftime('%d %b %Y')}</div>
@@ -2587,16 +2693,17 @@ def render_combined_channels_page():
     end_date = st.date_input(
         "📅 End Date", min_value=min_d, max_value=max_d, key="comb_end_date"
     )
+  all_channel_opts = ["Shopify", "Myntra", "Nykaa", "Exhibition", "B2B"]
   with f5:
     sel_channels = st.multiselect(
         "🏪 Active Channels",
-        options=["Shopify", "Myntra", "Nykaa"],
-        default=["Shopify", "Myntra", "Nykaa"],
+        options=all_channel_opts,
+        default=all_channel_opts,
         key="comb_channels_sel",
     )
 
   if not sel_channels:
-    sel_channels = ["Shopify", "Myntra", "Nykaa"]
+    sel_channels = all_channel_opts
 
   if start_date > end_date:
     st.error("Start Date must be on or before End Date.")
@@ -2608,6 +2715,12 @@ def render_combined_channels_page():
       ),
       "Myntra": _compute_myntra_window_summary(df_myntra, start_date, end_date),
       "Nykaa": _compute_nykaa_window_summary(df_nykaa, start_date, end_date),
+      "Exhibition": _compute_exhibition_b2b_window_summary(
+          df_exhib_sales, "Exhibition", start_date, end_date
+      ),
+      "B2B": _compute_exhibition_b2b_window_summary(
+          df_exhib_sales, "B2B", start_date, end_date
+      ),
   }
 
   span_days = max((end_date - start_date).days + 1, 1)
@@ -2619,6 +2732,12 @@ def render_combined_channels_page():
       ),
       "Myntra": _compute_myntra_window_summary(df_myntra, prev_start, prev_end),
       "Nykaa": _compute_nykaa_window_summary(df_nykaa, prev_start, prev_end),
+      "Exhibition": _compute_exhibition_b2b_window_summary(
+          df_exhib_sales, "Exhibition", prev_start, prev_end
+      ),
+      "B2B": _compute_exhibition_b2b_window_summary(
+          df_exhib_sales, "B2B", prev_start, prev_end
+      ),
   }
 
   active_cur = [cur_map[ch] for ch in sel_channels]
@@ -3073,7 +3192,7 @@ def render_combined_channels_page():
     """)
 
   d_col1, d_col2, d_col3 = st.columns([1.0, 1.0, 1.45])
-  ch_colors = ["#4F46E5", "#EC4899", "#F59E0B"]
+  ch_colors = ["#4F46E5", "#EC4899", "#F59E0B", "#10B981", "#0EA5E9"]
   with d_col1:
     _html(
         '<div class="card-box"><div class="card-title">🍩 Net Revenue Share'
