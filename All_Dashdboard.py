@@ -1030,7 +1030,12 @@ MYNTRA_ALT_NAMES = [
     "Myntra_Consolidated_Orders_Final.xlsx",
     "Myntra_Consolidated_Orders.xlsx",
 ]
-NYKAA_DEFAULT_NAME = "OrderExport (16).xls"
+NYKAA_DEFAULT_NAME = "Nykaa_Dashboard_tool.xlsx"
+NYKAA_ALT_NAMES = [
+    "Nykaa_Dashboard_tool.xlsx",
+    "Nykaa_Consolidated_Orders_Final.xlsx",
+    "OrderExport (16).xls",
+]
 EXHIB_B2B_DEFAULT_NAME = "Combined_Exhibition_and_B2B_Analysis.xlsx"
 
 INDIA_STATE_MAP = {
@@ -1389,6 +1394,16 @@ def load_nykaa_data(file_src):
     df = pd.read_csv(file_src, low_memory=False)
   else:
     df = _read_excel_or_html_table(file_src, preferred_sheet="Export")
+    if df is not None and not df.empty and "Web Order No" not in df.columns:
+      for c_try in df.columns:
+        match_rows = df[df[c_try].astype(str).str.strip().str.lower() == "web order no"]
+        if not match_rows.empty:
+          h_i = match_rows.index[0]
+          new_hdr = df.iloc[h_i].fillna("").astype(str).str.strip().tolist()
+          df = df.iloc[h_i + 1:].copy()
+          df.columns = new_hdr
+          df = df.dropna(how="all").reset_index(drop=True)
+          break
 
   df = df.drop_duplicates().copy()
   odate_col = _find_col(df, ["Order Date", "order_date", "Created Date"])
@@ -2382,8 +2397,8 @@ with st.sidebar:
       key="sb_up_myntra",
   )
   sb_up_nykaa = st.file_uploader(
-      "OrderExport (16).xls",
-      type=["xls", "xlsx", "csv"],
+      "Nykaa_Dashboard_tool.xlsx / OrderExport",
+      type=["xlsx", "xls", "csv"],
       key="sb_up_nykaa",
   )
   sb_up_exhib = st.file_uploader(
@@ -2412,10 +2427,10 @@ myntra_src, myntra_status = _resolve_source(
     uploaded_obj=sb_up_myntra,
 )
 nykaa_src, nykaa_status = _resolve_source(
-    [NYKAA_DEFAULT_NAME],
-    ["*OrderExport*.xls*", "*nykaa*.xls*", "*nykaa*.csv"],
+    NYKAA_ALT_NAMES,
+    ["*Nykaa_Dashboard*.xlsx", "*Nykaa_Consolidated*.xlsx", "*OrderExport*.xls*", "*nykaa*.xls*", "*nykaa*.csv"],
     NYKAA_DEFAULT_NAME,
-    keyword_tokens=["orderexport", "nykaa"],
+    keyword_tokens=["nykaa_dashboard", "orderexport", "nykaa"],
     uploaded_obj=sb_up_nykaa,
 )
 exhib_src, exhib_status = _resolve_source(
