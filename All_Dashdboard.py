@@ -92,7 +92,7 @@ def _to_excel_bytes(data_or_sheets, sheet_name: str = "Report") -> bytes:
       safe_s = (safe_s[:28] + f"_{len(clean_sheets)+1}")[:31]
     cdf = raw_df.copy() if raw_df is not None else pd.DataFrame()
     for col in cdf.columns:
-      if pd.api.types.is_datetime64tz_dtype(cdf[col]):
+      if isinstance(cdf[col].dtype, pd.DatetimeTZDtype):
         cdf[col] = cdf[col].dt.tz_localize(None)
     clean_sheets[safe_s] = cdf
 
@@ -1283,18 +1283,26 @@ def load_myntra_data(source):
   sale_ord_col = _find_col(df, ["sale_order_code", "Sale Order Code"])
   item_col = _find_col(df, ["item_id", "Item ID"])
 
-  df["Unique_Order_Key"] = (
-      df[ord_num_col].replace("", np.nan).fillna(df.index.astype(str))
-      if ord_num_col
-      else df.index.astype(str)
+  idx_series = pd.Series(df.index.astype(str), index=df.index)
+
+  if ord_num_col:
+    ord_s = df[ord_num_col].fillna("").astype(str).str.strip()
+    df["Unique_Order_Key"] = np.where(ord_s != "", ord_s, idx_series)
+  else:
+    df["Unique_Order_Key"] = idx_series
+
+  sale_s = (
+      df[sale_ord_col].fillna("").astype(str).str.strip()
+      if sale_ord_col
+      else pd.Series([""] * len(df), index=df.index)
   )
-  df["Unit_Key"] = (
-      df[item_col]
-      .replace("", np.nan)
-      .fillna(df[sale_ord_col] if sale_ord_col else df.index.astype(str))
-      if item_col
-      else (df[sale_ord_col] if sale_ord_col else df.index.astype(str))
-  )
+  fallback_unit = np.where(sale_s != "", sale_s, idx_series)
+
+  if item_col:
+    item_s = df[item_col].fillna("").astype(str).str.strip()
+    df["Unit_Key"] = np.where(item_s != "", item_s, fallback_unit)
+  else:
+    df["Unit_Key"] = fallback_unit
 
   ois_col = _find_col(df, ["order_item_status", "Order Item Status", "status"])
   rt_col = _find_col(df, ["return_type", "Return Type"])
