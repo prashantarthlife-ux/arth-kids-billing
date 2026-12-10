@@ -6668,33 +6668,58 @@ def render_myntra_page():
   with tab2:
       st_l, st_r = st.columns([1.3, 1.0])
       with st_l:
-          _html('<div class="card-box"><div class="card-title">🗺️ Top 10 States by Units (Red = High RTO ≥ 30%)</div>')
+          _html('<div class="card-box"><div class="card-title">Top 10 States by Units (Red = High RTO >= 30%) - Total Returns = RTO + Customer Return</div>')
           state_df = p_df.groupby("State_Full", as_index=False).agg(
               Units=("Unit_Key", "count"),
               Delivered=("Final_Status", lambda s: (s == "Delivered").sum()),
               RTO=("Final_Status", lambda s: (s == "RTO").sum()),
               Cust_Return=("Final_Status", lambda s: (s == "Customer Return").sum()),
+              Total_Return=("Final_Status", lambda s: s.isin(["RTO", "Customer Return"]).sum()),
               Net_INR=("seller_paid_amount", lambda s: s[p_df.loc[s.index, "Final_Status"] == "Delivered"].sum()),
           ).sort_values("Units", ascending=False).head(10).sort_values("Units", ascending=True).reset_index(drop=True)
           state_df["RTO_%"] = np.where(state_df["Units"] > 0, (state_df["RTO"] / state_df["Units"] * 100.0).round(1), 0.0)
+          state_df["Return_%"] = np.where(state_df["Units"] > 0, (state_df["Total_Return"] / state_df["Units"] * 100.0).round(1), 0.0)
           fig_st = go.Figure(go.Bar(
               y=state_df["State_Full"], x=state_df["Units"], orientation="h",
+              customdata=state_df[["RTO", "Cust_Return", "Total_Return", "Return_%"]].to_numpy(),
               marker=dict(color=["#EF4444" if r >= 30.0 else "#2563EB" for r in state_df["RTO_%"]], cornerradius=6),
-              text=[f"{int(u)} Units (RTO {r:.0f}%)" for u, r in zip(state_df["Units"], state_df["RTO_%"])],
+              text=[f"{int(u)} Units | {int(t)} Returns ({r:.1f}%)" for u, t, r in zip(state_df["Units"], state_df["Total_Return"], state_df["Return_%"])],
               textposition="outside", cliponaxis=False,
+              hovertemplate="<b>%{y}</b><br>Units: %{x:,.0f}<br>RTO: %{customdata[0]:,.0f}<br>Customer Return: %{customdata[1]:,.0f}<br>Total Returns: %{customdata[2]:,.0f} (%{customdata[3]:.1f}%)<extra></extra>",
           ))
-          _style_fig(fig_st, height=380, margins=dict(l=10, r=115, t=20, b=20), showlegend=False)
-          fig_st.update_xaxes(range=[0, max(float(state_df["Units"].max()) * 1.42, 5.0)])
+          _style_fig(fig_st, height=390, margins=dict(l=10, r=170, t=20, b=20), showlegend=False)
+          fig_st.update_xaxes(range=[0, max(float(state_df["Units"].max()) * 1.65, 5.0)])
           st.plotly_chart(fig_st, use_container_width=True)
           _html("</div>")
-  
+
       with st_r:
-          _html('<div class="card-box"><div class="card-title">📋 State-Wise Risk & Net Revenue</div>')
-          st_show = state_df.sort_values("Units", ascending=False)[["State_Full", "Units", "Delivered", "RTO", "RTO_%", "Cust_Return", "Net_INR"]].copy()
-          st_show["Net_INR"] = st_show["Net_INR"].round(0)
-          _safe_dataframe(st_show, height=370)
+          total_rto = int(p_df["Final_Status"].eq("RTO").sum())
+          total_customer_return = int(p_df["Final_Status"].eq("Customer Return").sum())
+          total_returns = total_rto + total_customer_return
+          _html('<div class="card-box"><div class="card-title">Selected Period Return Mix (All States)</div>')
+          if total_returns > 0:
+              fig_return_mix = go.Figure(go.Pie(
+                  labels=["RTO", "Customer Return"],
+                  values=[total_rto, total_customer_return],
+                  hole=0.62,
+                  sort=False,
+                  marker=dict(colors=["#EF4444", "#F59E0B"]),
+                  textinfo="label+value+percent",
+                  textposition="inside",
+                  hovertemplate="%{label}: %{value:,.0f} units (%{percent})<extra></extra>",
+              ))
+              _style_fig(fig_return_mix, height=350, margins=dict(l=10, r=10, t=12, b=12), showlegend=False)
+              fig_return_mix.add_annotation(text=f"{total_returns:,}<br>Total Returns", x=0.5, y=0.5, showarrow=False, font=dict(size=15, color="#0F172A"))
+              st.plotly_chart(fig_return_mix, use_container_width=True)
+          else:
+              st.info("No RTO or Customer Return units in the selected filters.")
           _html("</div>")
-  
+
+      _html('<div class="card-box"><div class="card-title">State-Wise Risk, Total Returns & Net Revenue</div>')
+      st_show = state_df.sort_values("Units", ascending=False)[["State_Full", "Units", "Delivered", "RTO", "Cust_Return", "Total_Return", "RTO_%", "Return_%", "Net_INR"]].copy()
+      st_show["Net_INR"] = st_show["Net_INR"].round(0)
+      _safe_dataframe(st_show, height=370)
+      _html("</div>")
       _html('<div class="sec-header-ctrl"><div class="sec-title">🎯 High-Return SKUs & Production Action Plan</div><div class="sec-sub">SKUs sorted by total RTO + Return issues</div></div>')
       m_ctrl = p_df.copy()
       m_ctrl["_is_rto"] = m_ctrl["Final_Status"] == "RTO"
