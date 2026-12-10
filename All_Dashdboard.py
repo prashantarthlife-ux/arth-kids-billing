@@ -2823,6 +2823,23 @@ def render_combined_channels_page():
     })
   ch_summary_df = pd.DataFrame(ch_rows)
 
+  offline_channels_selected = bool({"Exhibition", "B2B"}.intersection(sel_channels))
+  total_operating_expenses = 0.0
+  expenses_loaded = False
+  if (
+      offline_channels_selected
+      and not df_exhib_exp.empty
+      and "Date_dt" in df_exhib_exp.columns
+      and "Amount" in df_exhib_exp.columns
+  ):
+    expense_period = df_exhib_exp[
+        df_exhib_exp["Date_dt"].notna()
+        & (df_exhib_exp["Date_dt"].dt.date >= start_date)
+        & (df_exhib_exp["Date_dt"].dt.date <= end_date)
+    ]
+    total_operating_expenses = float(expense_period["Amount"].sum())
+    expenses_loaded = True
+
   top_rev_row = ch_summary_df.sort_values(
       "Net_Revenue_INR", ascending=False
   ).iloc[0]
@@ -2918,7 +2935,7 @@ def render_combined_channels_page():
   with r_col2:
     _html(
         '<div class="card-box"><div class="card-title">🏪 Channel-Wise Gross'
-        " vs. Net Revenue</div>"
+        " vs. Net Revenue + Total Expenses</div>"
     )
     fig_ch_gn = go.Figure()
     fig_ch_gn.add_trace(
@@ -2949,8 +2966,24 @@ def render_combined_channels_page():
             cliponaxis=False,
         )
     )
+    if offline_channels_selected and expenses_loaded:
+      fig_ch_gn.add_trace(
+          go.Bar(
+              x=["Total Expenses"],
+              y=[total_operating_expenses],
+              name="Total Expenses (Exhibition + B2B)",
+              marker=dict(color="#EF4444", cornerradius=7),
+              text=[f"INR {total_operating_expenses:,.0f}"],
+              textposition="outside",
+              cliponaxis=False,
+              hovertemplate="Total Exhibition + B2B Expenses: INR %{y:,.2f}<extra></extra>",
+          )
+      )
+
     max_ch_rev = max(
-        float(ch_summary_df["Gross_Revenue_INR"].max()) * 1.28, 100.0
+        float(ch_summary_df["Gross_Revenue_INR"].max()) * 1.28,
+        total_operating_expenses * 1.28,
+        100.0
     )
     _style_fig(
         fig_ch_gn,
@@ -2964,6 +2997,13 @@ def render_combined_channels_page():
         fig_ch_gn, use_container_width=True, key="comb_ch_gn_chart"
     )
     _html("</div>")
+    if offline_channels_selected:
+      st.caption(
+          "Expenses show recorded Exhibition and B2B operating costs for the selected dates; "
+          "the workbook does not provide expense allocations for Shopify, Myntra, or Nykaa."
+          if expenses_loaded
+          else "Exhibition/B2B expense data is not connected for this date range."
+      )
 
   _html(f"""
     <div class="sec-header-ord">
