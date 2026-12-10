@@ -1221,7 +1221,7 @@ def load_myntra_data(source):
             if id_c in df.columns:
                 df[id_c] = df[id_c].fillna("").astype(str).str.strip().replace("nan", "")
 
-if "item_id" in df.columns and df["item_id"].fillna("").astype(str).str.strip().ne("").any():
+        if "item_id" in df.columns and df["item_id"].fillna("").astype(str).str.strip().ne("").any():
             df = df.drop_duplicates(subset=["item_id"], keep="last").copy()
         elif all(c in df.columns for c in MYNTRA_DUP_COLS):
             df = df.drop_duplicates(subset=MYNTRA_DUP_COLS, keep="last").copy()
@@ -1230,7 +1230,7 @@ if "item_id" in df.columns and df["item_id"].fillna("").astype(str).str.strip().
         # Cohort attribution always uses order_date (order creation month in IST)
         ord_dt_col = _find_col(df, ["order_date", "Order Date", "order_created_date"])
         if ord_dt_col:
-parsed_dates = pd.to_datetime(df[ord_dt_col], errors="coerce", format="mixed")
+            parsed_dates = pd.to_datetime(df[ord_dt_col], errors="coerce", format="mixed")
             if getattr(parsed_dates.dt, "tz", None) is not None:
                 parsed_dates = parsed_dates.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
             df["order_date_dt"] = parsed_dates
