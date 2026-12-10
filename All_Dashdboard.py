@@ -1202,6 +1202,128 @@ def _get_final_status_from_two_cols(order_item_status, return_type):
     return ois.title() if ois and ois != "nan" else "Unknown"
 
 
+
+def _build_myntra_master_pnl(dispatch_df, rto_df, return_df, expenses_df):
+    """Create monthly Excel-parity P&L and an order-level RTO/return audit table."""
+    def _sheet_dates(values):
+        raw = values.astype(str).str.strip()
+        out = pd.Series(pd.NaT, index=values.index, dtype="datetime64[ns]")
+        compact = raw.str.fullmatch(r"\d{8}", na=False)
+        if compact.any():
+            out.loc[compact] = pd.to_datetime(raw.loc[compact], format="%Y%m%d", errors="coerce")
+        numeric = pd.to_numeric(raw, errors="coerce")
+        serial = (~compact) & numeric.between(20000, 80000)
+        if serial.any():
+            out.loc[serial] = pd.to_datetime(numeric.loc[serial], unit="D", origin="1899-12-30", errors="coerce")
+        other = (~compact) & (~serial) & raw.ne("")
+        if other.any():
+            parsed = pd.to_datetime(raw.loc[other], format="mixed", dayfirst=True, errors="coerce")
+            if getattr(parsed.dt, "tz", None) is not None:
+                parsed = parsed.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+            out.loc[other] = parsed
+        return out
+
+    def _prepare_monthly(frame, date_candidates):
+        if frame is None or frame.empty:
+            return pd.DataFrame()
+        date_col = _find_col(frame, date_candidates)
+        if not date_col:
+            return pd.DataFrame()
+        work = frame.copy()
+        work["_Pnl_Date"] = _sheet_dates(work[date_col])
+        work["Year_Month"] = work["_Pnl_Date"].dt.strftime("%Y-%m")
+        return work.dropna(subset=["_Pnl_Date"]).copy()
+
+    d = _prepare_monthly(dispatch_df, ["Order_Created_Date", "order_created_date"])
+    if not d.empty:
+        total_col = _find_col(d, ["Total_Amount", "total_amount"])
+        taxable_col = _find_col(d, ["Taxable_Amount", "taxable_amount"])
+        tax_cols = [c for c in [_find_col(d, ["Igst_Amount", "igst_amount"]), _find_col(d, ["Cgst_Amount", "cgst_amount"]), _find_col(d, ["Sgst_Amount", "sgst_amount"]), _find_col(d, ["Cess_Amount", "cess_amount"])] if c]
+        tcs_cols = [c for c in [_find_col(d, ["Tcs_Igst_Amount", "tcs_igst_amount"]), _find_col(d, ["Tcs_Cgst_Amount", "tcs_cgst_amount"]), _find_col(d, ["Tcs_Sgst_Amount", "tcs_sgst_amount"])] if c]
+        d["_Total_Sale"] = _to_num(d[total_col]) if total_col else 0.0
+        d["_Taxable"] = _to_num(d[taxable_col]) if taxable_col else 0.0
+        d["_All_Taxes"] = sum((_to_num(d[c]) for c in tax_cols), pd.Series(0.0, index=d.index))
+        d["_Net_TCS"] = sum((_to_num(d[c]) for c in tcs_cols), pd.Series(0.0, index=d.index))
+        d_month = d.groupby("Year_Month", as_index=False).agg(
+            Total_Sale=("_Total_Sale", "sum"), Taxable_Amount=("_Taxable", "sum"),
+            All_Taxes=("_All_Taxes", "sum"), Net_TCS=("_Net_TCS", "sum"),
+            Disp_Units=("_Total_Sale", "size"),
+        )
+    else:
+        d_month = pd.DataFrame(columns=["Year_Month", "Total_Sale", "Taxable_Amount", "All_Taxes", "Net_TCS", "Disp_Units"])
+
+    r = _prepare_monthly(rto_df, ["order_created_date", "Order_Created_Date"])
+    if not r.empty:
+        flag_col = _find_col(r, ["is_rto"])
+        status_col = _find_col(r, ["item_status", "order_status"])
+        flag = r[flag_col].fillna("").astype(str).str.strip().str.lower().isin(["1", "true", "yes", "rto"]) if flag_col else pd.Series(False, index=r.index)
+        status = r[status_col].fillna("").astype(str).str.strip().str.lower().str.contains("rto", na=False) if status_col else pd.Series(False, index=r.index)
+        r = r[flag | status].copy() if flag_col or status_col else r
+        r_amount_col = _find_col(r, ["seller_price", "final_amount"])
+        r["_RTO_Amt"] = _to_num(r[r_amount_col]) if r_amount_col else 0.0
+        r_month = r.groupby("Year_Month", as_index=False).agg(RTO_Amt=("_RTO_Amt", "sum"), RTO_Units=("_RTO_Amt", "size"))
+    else:
+        r_month = pd.DataFrame(columns=["Year_Month", "RTO_Amt", "RTO_Units"])
+
+    c = _prepare_monthly(return_df, ["order_created_date", "Order_Created_Date"])
+    if not c.empty:
+        c_amount_col = _find_col(c, ["seller_price", "final_amount"])
+        qty_col = _find_col(c, ["Qty", "quantity"])
+        c["_Return_Amt"] = _to_num(c[c_amount_col]) if c_amount_col else 0.0
+        c["_Return_Units"] = _to_num(c[qty_col]) if qty_col else 1.0
+        c_month = c.groupby("Year_Month", as_index=False).agg(Return_Amt=("_Return_Amt", "sum"), Ret_Units=("_Return_Units", "sum"))
+    else:
+        c_month = pd.DataFrame(columns=["Year_Month", "Return_Amt", "Ret_Units"])
+
+    e = expenses_df.copy() if expenses_df is not None else pd.DataFrame()
+    if not e.empty:
+        month_col = _find_col(e, ["Months", "Month", "Date"])
+        e["_Expense_Date"] = _sheet_dates(e[month_col]) if month_col else pd.NaT
+        e["Year_Month"] = e["_Expense_Date"].dt.strftime("%Y-%m")
+        for target, candidates in [
+            ("Commission_Fee", ["Commission Fees", "Commission Fee"]),
+            ("Marketing", ["Marketing Fees", "Marketing"]),
+            ("Logistic_Charge", ["Logistics Fees", "Logistic Charge", "Logistics"]),
+            ("Other_Charges", ["Other Charges", "Other_Charges"]),
+        ]:
+            col = _find_col(e, candidates)
+            e[target] = _to_num(e[col]) if col else 0.0
+        e = e.dropna(subset=["Year_Month"])
+        e_month = e.groupby("Year_Month", as_index=False)[["Commission_Fee", "Marketing", "Logistic_Charge", "Other_Charges"]].sum()
+    else:
+        e_month = pd.DataFrame(columns=["Year_Month", "Commission_Fee", "Marketing", "Logistic_Charge", "Other_Charges"])
+
+    month_keys = sorted(set(d_month.get("Year_Month", [])) | set(r_month.get("Year_Month", [])) | set(c_month.get("Year_Month", [])) | set(e_month.get("Year_Month", [])))
+    pnl = pd.DataFrame({"Year_Month": month_keys})
+    for monthly in [d_month, r_month, c_month, e_month]:
+        if not monthly.empty:
+            pnl = pnl.merge(monthly, on="Year_Month", how="left")
+    for col in ["Total_Sale", "Taxable_Amount", "All_Taxes", "Net_TCS", "Disp_Units", "RTO_Amt", "RTO_Units", "Return_Amt", "Ret_Units", "Commission_Fee", "Marketing", "Logistic_Charge", "Other_Charges"]:
+        if col not in pnl.columns:
+            pnl[col] = 0.0
+        pnl[col] = pd.to_numeric(pnl[col], errors="coerce").fillna(0.0)
+    pnl["Net_Sale"] = pnl["Total_Sale"] - pnl["RTO_Amt"] - pnl["Return_Amt"]
+    pnl["Net_Payout"] = pnl["Net_Sale"] - pnl["Commission_Fee"] - pnl["All_Taxes"] - pnl["Logistic_Charge"] - pnl["Marketing"] - pnl["Other_Charges"]
+    pnl["Month_Label"] = pnl["Year_Month"].map(lambda ym: pd.Period(ym, freq="M").strftime("%b %Y").upper())
+    pnl = pnl.sort_values("Year_Month").reset_index(drop=True)
+
+    audit_parts = []
+    for frame, date_candidates, status, amount_candidates, sheet_name in [
+        (r, ["order_created_date", "Order_Created_Date"], "RTO", ["seller_price", "final_amount"], "RTO"),
+        (c, ["order_created_date", "Order_Created_Date"], "Customer Return", ["seller_price", "final_amount"], "Customer_Return"),
+    ]:
+        if frame is None or frame.empty:
+            continue
+        audit = frame.copy()
+        date_col = _find_col(audit, date_candidates)
+        audit["Counted Month"] = _sheet_dates(audit[date_col]).dt.strftime("%b %Y").str.upper() if date_col else ""
+        amount_col = _find_col(audit, amount_candidates)
+        audit["P&L Status"] = status
+        audit["P&L Amount"] = _to_num(audit[amount_col]) if amount_col else 0.0
+        audit["Audit Sheet"] = sheet_name
+        audit_parts.append(audit)
+    audit_log = pd.concat(audit_parts, ignore_index=True, sort=False) if audit_parts else pd.DataFrame()
+    return pnl, audit_log
 @st.cache_data(show_spinner=False)
 def load_myntra_data(source):
     """Load Order_Flow sheet + audit sheets (Dispatch, RTO) and compute 2-column status & reconciliation."""
@@ -1215,6 +1337,8 @@ def load_myntra_data(source):
     xls, tmp_path = _open_excel_safe(source)
     disp_df = pd.DataFrame()
     rto_df = pd.DataFrame()
+    customer_return_df = pd.DataFrame()
+    expense_df = pd.DataFrame()
     try:
         sheet_used = MYNTRA_MAIN_SHEET_NAME if MYNTRA_MAIN_SHEET_NAME in xls.sheet_names else xls.sheet_names[0]
         df = pd.read_excel(xls, sheet_name=sheet_used, dtype=dtype_map)
@@ -1341,6 +1465,12 @@ def load_myntra_data(source):
             if oid_col:
                 rto_oids = set(rto_df[oid_col].fillna("").astype(str).str.strip())
                 rto_missing_codes = sorted(list(of_rto_codes - rto_oids))
+        customer_sheet = next((s for s in xls.sheet_names if s.strip().lower() == "customer_return"), None)
+        if customer_sheet:
+            customer_return_df = pd.read_excel(xls, sheet_name=customer_sheet, dtype=str)
+        expense_sheet = next((s for s in xls.sheet_names if s.strip().lower() == "myntra expenses"), None)
+        if expense_sheet:
+            expense_df = pd.read_excel(xls, sheet_name=expense_sheet)
     finally:
         xls.close()
         if tmp_path and os.path.exists(tmp_path):
@@ -1349,6 +1479,7 @@ def load_myntra_data(source):
             except OSError:
                 pass
 
+    pnl_monthly_df, audit_log_df = _build_myntra_master_pnl(disp_df, rto_df, customer_return_df, expense_df)
     in_tr = int((df["Final_Status"] == "In Transit").sum())
     audit_info = {
         "file_name": base_nm,
@@ -1368,6 +1499,8 @@ def load_myntra_data(source):
         "rto_final_amt": rto_final_amt,
         "rto_gap": of_rto_all - rto_seller_amt,
         "rto_missing_codes": rto_missing_codes,
+        "pnl_monthly_df": pnl_monthly_df,
+        "audit_log_df": audit_log_df,
     }
     return df, audit_info
 
@@ -6506,553 +6639,513 @@ def render_shopify_forecast_page():
 # 8. PAGE 3: MYNTRA MASTER P&L, 6 SEPARATE ORDER KPIs & RECONCILIATION
 # ==============================================================================
 def render_myntra_page():
-    """Render Myntra analytics with accurate order_date bounds and filter synchronization."""
-    df_all, _ = load_myntra_data(myntra_src)
-    if df_all.empty:
-        st.warning(f"File `{MYNTRA_CONSOLIDATED_NAME}` was not found in GitHub or upload panel.")
+    if myntra_src is None:
+        st.warning(f"File `{MYNTRA_CONSOLIDATED_NAME}` was not found in the connected source or upload panel.")
         return
 
-    valid_dates = df_all["order_date_dt"].dropna()
-    if valid_dates.empty:
-        st.error("No valid dates found in Myntra `order_date` / `order_date_dt`.")
+    df_all, audit_info = load_myntra_data(myntra_src)
+    pnl_monthly_df = audit_info.get("pnl_monthly_df", pd.DataFrame())
+    audit_log_df = audit_info.get("audit_log_df", pd.DataFrame())
+
+    if df_all.empty and pnl_monthly_df.empty:
+        st.warning(f"File `{MYNTRA_CONSOLIDATED_NAME}` has no Order_Flow or Dispatch rows.")
         return
 
-    min_d = valid_dates.min().date()
-    max_d = valid_dates.max().date()
-
-    avail_months_myn = sorted(valid_dates.dt.to_period("M").astype(str).unique().tolist(), reverse=True)
-    latest_m_myn = avail_months_myn[0]
-    def_start_myn, def_end_myn = _month_bounds(latest_m_myn, min_d, max_d)
-    _sync_refresh_dates("myntra", min_d, max_d, def_start_myn, def_end_myn)
-
-    disp_m_start = min(max(st.session_state.get("myntra_start_date", def_start_myn), min_d), max_d)
-    disp_m_end = min(max(st.session_state.get("myntra_end_date", def_end_myn), min_d), max_d)
+    # Include every month present in either the master P&L sheets or Order_Flow.
+    month_values = set()
+    if not pnl_monthly_df.empty and "Year_Month" in pnl_monthly_df.columns:
+        month_values.update(pnl_monthly_df["Year_Month"].dropna().astype(str).tolist())
+    if not df_all.empty and "Year_Month" in df_all.columns:
+        month_values.update(df_all["Year_Month"].dropna().astype(str).tolist())
+    avail_months = sorted(month_values, reverse=True)
+    month_label_map = {
+        ym: pd.Period(ym, freq="M").strftime("%b %Y").upper() for ym in avail_months
+    }
+    label_to_ym = {v: k for k, v in month_label_map.items()}
+    dropdown_opts = ["ALL MONTHS"] + [month_label_map[ym] for ym in avail_months]
 
     _html(f"""
     <div class="exec-banner myntra">
         <div class="exec-banner-left">
             {LOGO_BANNER_HTML}
             <div>
-                <div class="exec-title">ARTH LIFE Kids Fashion — Myntra Analysis</div>
-                <div class="exec-sub">Connected to Myntra_Consolidated_Orders.xlsx • Order Dates: {min_d.strftime('%d %b %Y')} to {max_d.strftime('%d %b %Y')}</div>
+                <div class="exec-title">ARTH LIFE Kids Fashion — Myntra Master P&L & Order KPIs</div>
+                <div class="exec-sub">File: <b>{audit_info.get('file_name')}</b> • Exact Excel Master Logic: <b>Order_Created_Date Cohort</b> (Dispatch + RTO + Customer_Return + Myntra Expenses + Order_Flow)</div>
             </div>
         </div>
-        <div class="exec-pill">📅 Order Date: {disp_m_start.strftime('%d %b %Y')} — {disp_m_end.strftime('%d %b %Y')}</div>
+        <div class="exec-pill">🛍️ Live Month Filter Sync</div>
     </div>
     """)
 
-    oct_lbl = f"01 Oct – {min(datetime.date(max_d.year, 10, 31), max_d).strftime('%d %b %Y')}"
-    jul_lbl = f"01 Jul – {max_d.strftime('%d %b %Y')}"
-
-    f1, f2, f3, f4, f5 = st.columns([1.15, 1.05, 0.95, 0.95, 1.35])
+    # --- LIVE MONTH-WISE FILTER BAR (Matches Excel Final_Dashboard!B1) ---
+    f1, f2, f3 = st.columns([1.3, 1.3, 1.4])
     with f1:
-        sel_m_myn = st.selectbox(
-            "🗓️ Month-wise Filter",
-            options=["Latest Month (" + latest_m_myn + ")"] + avail_months_myn + ["All Available Dates"],
+        sel_period = st.selectbox(
+            "🗓️ Report Month (Excel B1 Dropdown Parity)",
+            options=dropdown_opts,
             index=0,
-            key="myn_month_sel",
+            key="myn_master_month_sel",
         )
+    status_opts = sorted(df_all["Final_Status"].unique().tolist()) if not df_all.empty else []
+    pm_opts = sorted(df_all["Payment_Mode"].unique().tolist()) if not df_all.empty else []
     with f2:
-        preset = st.selectbox(
-            "📅 Quick Preset",
-            ["Month / Latest", oct_lbl, jul_lbl, "All Available Dates"],
-            index=0,
-            key="myn_preset",
-        )
-
-    if preset == oct_lbl:
-        p_s = min(max(datetime.date(max_d.year, 10, 1), min_d), max_d)
-        p_e = min(max(datetime.date(max_d.year, 10, 31), min_d), max_d)
-    elif preset == jul_lbl:
-        p_s = min(max(datetime.date(max_d.year, 7, 1), min_d), max_d)
-        p_e = max_d
-    elif preset == "All Available Dates" or sel_m_myn == "All Available Dates":
-        p_s, p_e = min_d, max_d
-    else:
-        chosen_m = latest_m_myn if sel_m_myn.startswith("Latest Month") else sel_m_myn
-        p_s, p_e = _month_bounds(chosen_m, min_d, max_d)
-
-    p_s = min(max(p_s, min_d), max_d)
-    p_e = min(max(p_e, min_d), max_d)
-
-    if st.session_state.get("_myn_last_choice") != (sel_m_myn, preset):
-        st.session_state["_myn_last_choice"] = (sel_m_myn, preset)
-        st.session_state["myntra_start_date"] = p_s
-        st.session_state["myntra_end_date"] = p_e
-        st.rerun()
-
-    all_comb_statuses = sorted(df_all["Combined_Status"].unique().tolist())
-
+        sel_statuses = st.multiselect("🔀 Order_Flow Status (Charts/Orders)", status_opts, default=status_opts, key="myn_st_sel")
     with f3:
-        start_date = st.date_input("📅 Start Date", min_value=min_d, max_value=max_d, key="myntra_start_date")
-    with f4:
-        end_date = st.date_input("📅 End Date", min_value=min_d, max_value=max_d, key="myntra_end_date")
-    with f5:
-        sel_comb_statuses = st.multiselect(
-            "🔀 Combined Status", all_comb_statuses, default=all_comb_statuses, key="myn_comb"
-        )
+        sel_pms = st.multiselect("💳 Payment Mode (Charts/Orders)", pm_opts, default=pm_opts, key="myn_pm_sel")
 
-    start_date = min(max(start_date, min_d), max_d)
-    end_date = min(max(end_date, min_d), max_d)
+    if not sel_statuses:
+        sel_statuses = status_opts
+    if not sel_pms:
+        sel_pms = pm_opts
 
-    if not sel_comb_statuses:
-        sel_comb_statuses = all_comb_statuses
+    # Filter Master P&L (strictly by Order_Created_Date month, matching VBA)
+    if sel_period == "ALL MONTHS":
+        pnl_sub = pnl_monthly_df.copy()
+        flow_period = df_all.copy()
+        audit_sub = audit_log_df.copy()
+    else:
+        sel_ym = label_to_ym[sel_period]
+        pnl_sub = pnl_monthly_df[pnl_monthly_df["Year_Month"] == sel_ym].copy() if not pnl_monthly_df.empty else pd.DataFrame()
+        flow_period = df_all[df_all["Year_Month"] == sel_ym].copy() if not df_all.empty else pd.DataFrame()
+        audit_sub = audit_log_df[audit_log_df["Counted Month"] == sel_period].copy() if not audit_log_df.empty else pd.DataFrame()
 
-    if start_date > end_date:
-        st.error("Start Date must be on or before End Date.")
-        return
+    # Filtered Order_Flow for interactive charts & SKU/State tabs
+    p_df = flow_period[
+        (flow_period["Final_Status"].isin(sel_statuses))
+        & (flow_period["Payment_Mode"].isin(sel_pms))
+    ].copy() if not flow_period.empty else pd.DataFrame()
 
-    p_df = df_all[
-        (df_all["order_date_dt"].dt.date >= start_date)
-        & (df_all["order_date_dt"].dt.date <= end_date)
-        & (df_all["Combined_Status"].isin(sel_comb_statuses))
-    ].copy()
+    # --- 1. COMPUTE EXACT EXCEL FINAL_DASHBOARD P&L VALUES ---
+    def _s(col):
+        return float(pnl_sub[col].sum()) if (not pnl_sub.empty and col in pnl_sub.columns) else 0.0
 
-    if p_df.empty:
-        st.info(
-            f"No Myntra orders found between {start_date.strftime('%d %b %Y')} and {end_date.strftime('%d %b %Y')}. "
-            f"Available Myntra order dates are {min_d.strftime('%d %b %Y')} to {max_d.strftime('%d %b %Y')}."
-        )
-        return
+    tot_sale = _s("Total_Sale")
+    rto_amt = _s("RTO_Amt")
+    ret_amt = _s("Return_Amt")
+    net_sale = tot_sale - rto_amt - ret_amt
+    taxable_amt = _s("Taxable_Amount")
+    comm_fee = _s("Commission_Fee")
+    all_taxes = _s("All_Taxes")
+    logi_chg = _s("Logistic_Charge")
+    mkt_fee = _s("Marketing")
+    oth_chg = _s("Other_Charges")
+    net_payout = net_sale - comm_fee - all_taxes - logi_chg - mkt_fee - oth_chg
+    net_tcs = _s("Net_TCS")
 
-    tot_ord = int(p_df["Unique_Order_Key"].nunique())
-    tot_rows = len(p_df)
+    disp_u = int(_s("Disp_Units"))
+    rto_u_pnl = int(_s("RTO_Units"))
+    ret_u_pnl = int(_s("Ret_Units"))
+    net_u_pnl = disp_u - rto_u_pnl - ret_u_pnl
 
-    has_pack = p_df["packing_date_dt"].notna()
-    inv_col = _find_col(p_df, ["invoice_number", "Invoice Number"])
-    has_inv = (
-        (p_df[inv_col].fillna("").astype(str).str.strip() != "")
-        if inv_col
-        else pd.Series([False] * len(p_df), index=p_df.index)
-    )
-    is_disp_mask = (
-        has_pack | has_inv | p_df["Status_Clean"].isin(["delivered", "in_transit", "reverse_in_transit", "shipped"])
-    )
-    disp_cnt = int(p_df[is_disp_mask]["Unique_Order_Key"].nunique()) if is_disp_mask.any() else 0
+    # --- 2. COMPUTE EXACT 6 SEPARATE ORDER KPIs (NO MoM %, DELIVERED AT BOTTOM) ---
+    if not flow_period.empty:
+        fs_all = flow_period["Final_Status"]
+        k_tot = len(flow_period)
+        k_rto = int((fs_all == "RTO").sum())
+        k_ret = int((fs_all == "Customer Return").sum())
+        k_exch = int((fs_all == "Exchange").sum())
+        k_deliv = int((fs_all == "Delivered").sum())
+        k_intr = max(k_tot - k_rto - k_ret - k_exch - k_deliv, 0)
+    else:
+        k_tot, k_rto, k_ret, k_exch, k_intr, k_deliv = disp_u, rto_u_pnl, ret_u_pnl, 0, 0, net_u_pnl
 
-    rt_l_series = p_df["Return_Type_Clean"]
-    st_l_series = p_df["Status_Clean"]
+    # Top Executive KPI Cards
+    gross_ret_pct = (net_sale / tot_sale * 100.0) if tot_sale > 0 else 0.0
+    payout_net_pct = (net_payout / net_sale * 100.0) if net_sale > 0 else 0.0
+    tot_exp_val = comm_fee + logi_chg + mkt_fee + oth_chg
 
-    is_rto_mask = rt_l_series.str.contains("rto", na=False) | st_l_series.str.contains("rto", na=False)
-    is_cust_ret_mask = (
-        (~is_rto_mask)
-        & (~rt_l_series.str.contains("exchange", na=False))
-        & (rt_l_series.str.contains("return", na=False) | st_l_series.str.contains("reverse", na=False))
-    )
-    is_exch_mask = rt_l_series.str.contains("exchange", na=False)
+    c1, c2, c3, c4, c5 = st.columns(5)
+    with c1:
+        _html(f'<div class="kpi-card"><div><div class="kpi-lbl">Total Sale ({sel_period})</div><div class="kpi-val">₹{tot_sale:,.2f}</div><span class="kpi-tag" style="background:#EEF2FF; color:#4F46E5;">{disp_u:,} Dispatched Units</span></div><div class="kpi-ico" style="background:#EEF2FF;">💰</div></div>')
+    with c2:
+        _html(f'<div class="kpi-card"><div><div class="kpi-lbl">RTO + Return Deduction</div><div class="kpi-val">₹{(rto_amt + ret_amt):,.2f}</div><span class="kpi-tag" style="background:#FEF2F2; color:#DC2626;">RTO {rto_u_pnl:,} (₹{rto_amt:,.0f}) · Ret {ret_u_pnl:,} (₹{ret_amt:,.0f})</span></div><div class="kpi-ico" style="background:#FEF2F2;">↩️</div></div>')
+    with c3:
+        _html(f'<div class="kpi-card"><div><div class="kpi-lbl">Net Sale (Excl. RTO & Ret)</div><div class="kpi-val">₹{net_sale:,.2f}</div><span class="kpi-tag" style="background:#ECFEFF; color:#0891B2;">{gross_ret_pct:.2f}% of Gross · {net_u_pnl:,} Net Units</span></div><div class="kpi-ico" style="background:#ECFEFF;">📦</div></div>')
+    with c4:
+        _html(f'<div class="kpi-card"><div><div class="kpi-lbl">Expenses + All Taxes</div><div class="kpi-val">₹{(tot_exp_val + all_taxes):,.2f}</div><span class="kpi-tag" style="background:#FFFBEB; color:#D97706;">Exp ₹{tot_exp_val:,.0f} · GST ₹{all_taxes:,.0f}</span></div><div class="kpi-ico" style="background:#FFFBEB;">🏷️</div></div>')
+    with c5:
+        _html(f'<div class="kpi-card"><div><div class="kpi-lbl">Net Payout (Pre-COGS)</div><div class="kpi-val">₹{net_payout:,.2f}</div><span class="kpi-tag" style="background:#ECFDF5; color:#059669;">{payout_net_pct:.2f}% of Net · TCS ₹{net_tcs:,.0f}</span></div><div class="kpi-ico" style="background:#ECFDF5;">📈</div></div>')
 
-    rto_df = p_df[is_rto_mask].copy()
-    cust_ret_df = p_df[is_cust_ret_mask].copy()
-    exch_df = p_df[is_exch_mask].copy()
-    deliv_df = p_df[st_l_series == "delivered"].copy()
+    st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
-    rto_cnt = int(rto_df["Unique_Order_Key"].nunique()) if not rto_df.empty else 0
-    cust_ret_cnt = int(cust_ret_df["Unique_Order_Key"].nunique()) if not cust_ret_df.empty else 0
-    exch_cnt = int(exch_df["Unique_Order_Key"].nunique()) if not exch_df.empty else 0
-    deliv_cnt = int(deliv_df["Unique_Order_Key"].nunique()) if not deliv_df.empty else 0
-
-    seller_rev = float(p_df["seller_paid_amount"].sum())
-    rto_seller_rev = float(rto_df["seller_paid_amount"].sum()) if not rto_df.empty else 0.0
-    cust_ret_seller_rev = float(cust_ret_df["seller_paid_amount"].sum()) if not cust_ret_df.empty else 0.0
-    net_seller_rev = max(seller_rev - rto_seller_rev - cust_ret_seller_rev, 0.0)
-
-    aov = seller_rev / tot_ord if tot_ord > 0 else 0.0
-    rto_pct = (rto_cnt / max(disp_cnt, 1) * 100) if disp_cnt > 0 else 0.0
-    cust_ret_pct = (cust_ret_cnt / max(disp_cnt, 1) * 100) if disp_cnt > 0 else 0.0
-
-    k1, k2, k3, k4, k5 = st.columns(5)
-    with k1:
-        _html(f"""
-        <div class="kpi-card">
-            <div>
-                <div class="kpi-lbl">Total Orders Created</div>
-                <div class="kpi-val">{tot_ord:,}</div>
-                <span class="kpi-tag" style="background:#EEF2FF; color:#4F46E5;">{tot_rows:,} Order Items</span>
-            </div>
-            <div class="kpi-ico" style="background:#EEF2FF;">🛍️</div>
-        </div>
-        """)
-    with k2:
-        _html(f"""
-        <div class="kpi-card">
-            <div>
-                <div class="kpi-lbl">Order Dispatched</div>
-                <div class="kpi-val">{disp_cnt:,}</div>
-                <span class="kpi-tag" style="background:#ECFEFF; color:#0891B2;">{disp_cnt/max(tot_ord,1)*100:.1f}% Dispatched</span>
-            </div>
-            <div class="kpi-ico" style="background:#ECFEFF;">📦</div>
-        </div>
-        """)
-    with k3:
-        _html(f"""
-        <div class="kpi-card">
-            <div>
-                <div class="kpi-lbl">RTO Count</div>
-                <div class="kpi-val">{rto_cnt:,} ({rto_pct:.1f}%)</div>
-                <span class="kpi-tag" style="background:#FEF2F2; color:#DC2626;">₹{rto_seller_rev:,.0f}</span>
-            </div>
-            <div class="kpi-ico" style="background:#FEF2F2;">↩️</div>
-        </div>
-        """)
-    with k4:
-        _html(f"""
-        <div class="kpi-card">
-            <div>
-                <div class="kpi-lbl">Customer Return Count</div>
-                <div class="kpi-val">{cust_ret_cnt:,} ({cust_ret_pct:.1f}%)</div>
-                <span class="kpi-tag" style="background:#FFF1F2; color:#BE123C;">₹{cust_ret_seller_rev:,.0f}</span>
-            </div>
-            <div class="kpi-ico" style="background:#FFF1F2;">📥</div>
-        </div>
-        """)
-    with k5:
-        _html(f"""
-        <div class="kpi-card">
-            <div>
-                <div class="kpi-lbl">Net Revenue</div>
-                <div class="kpi-val">₹{net_seller_rev:,.2f}</div>
-                <span class="kpi-tag" style="background:#ECFDF5; color:#059669;">Gross: ₹{seller_rev:,.0f}</span>
-            </div>
-            <div class="kpi-ico" style="background:#ECFDF5;">💰</div>
-        </div>
-        """)
-
-    st.markdown("<div style='height:18px;'></div>", unsafe_allow_html=True)
-
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "📈 Overview & Combined Status",
-        "↩️ RTO & Exchange Analysis",
-        "👗 Article Types & Top SKUs",
-        "📋 Orders Table & Download",
+    # --- BUILD FINAL_DASHBOARD P&L DATAFRAME & 6-ROW ORDER KPI DATAFRAME ---
+    pnl_items = [
+        ("Total sale", tot_sale, False, "bold"),
+        ("RTO", rto_amt, False, "red"),
+        ("Return", ret_amt, False, "red"),
+        ("Net sale", net_sale, False, "blue"),
+        ("Taxable Amount", taxable_amt, False, "normal"),
+        ("Commission Fee", comm_fee, False, "normal"),
+        ("All Taxes", all_taxes, False, "normal"),
+        ("Logistic Charge", logi_chg, False, "normal"),
+        ("Marketing", mkt_fee, False, "normal"),
+        ("Other Charges", oth_chg, False, "normal"),
+        ("Net Payout", net_payout, False, "green"),
+    ]
+    pnl_export_df = pd.DataFrame([
+        {
+            "Particulars": lbl,
+            "Myntra Sale (INR)": round(val, 2),
+            "Gross %": round((val / tot_sale * 100.0) if tot_sale > 0 else 0.0, 2),
+            "Net %": round((val / net_sale * 100.0) if net_sale > 0 else 0.0, 2),
+        }
+        for lbl, val, _, _ in pnl_items
     ])
 
+    kpi_rows = [
+        ("Total Order Count", k_tot, "aqua"),
+        ("RTO", k_rto, "red"),
+        ("Customer Returned", k_ret, "red"),
+        ("Customer Exchange", k_exch, "amber"),
+        ("In-Transit", k_intr, "amber"),
+        ("Total Successful Delivered", k_deliv, "green"),
+    ]
+    kpi_export_df = pd.DataFrame([
+        {
+            "Order KPIs": lbl,
+            "Count": cnt,
+            "Share %": round((cnt / k_tot * 100.0) if k_tot > 0 else 0.0, 2),
+        }
+        for lbl, cnt, _ in kpi_rows
+    ])
+
+    # ==========================================================================
+    # MAIN TABS (TAB 1 = EXACT EXCEL FINAL_DASHBOARD + KPIs + EXPENSES CHART)
+    # ==========================================================================
+    tab0, tab1, tab2, tab3, tab4 = st.tabs([
+        "📊 Final Dashboard (Excel Parity)",
+        "📈 Cohort Trends & 2-Col Status",
+        "🗺️ States & RTO/Return Control",
+        "👗 Categories & Top SKUs",
+        "📋 Audit_Log, Output File & Excel",
+    ])
+
+    with tab0:
+        d_left, d_right = st.columns([1.15, 1.15])
+        with d_left:
+            # Render Screenshot-Exact P&L HTML Table
+            rows_html = []
+            for lbl, val, _, style_tag in pnl_items:
+                g_pct = (val / tot_sale * 100.0) if tot_sale > 0 else 0.0
+                n_pct = (val / net_sale * 100.0) if net_sale > 0 else 0.0
+                if style_tag == "blue":
+                    tr_s = "background:#2F75B5; color:#FFFFFF; font-weight:800;"
+                elif style_tag == "green":
+                    tr_s = "background:#D9EAD3; color:#144B23; font-weight:800;" if val >= 0 else "background:#FFE1E1; color:#B40000; font-weight:800;"
+                elif style_tag == "red":
+                    tr_s = "color:#DC2626; font-weight:600;"
+                elif style_tag == "bold":
+                    tr_s = "font-weight:800; color:#0F172A;"
+                else:
+                    tr_s = "font-weight:600; color:#1E293B;"
+                rows_html.append(
+                    f'<tr style="{tr_s} border-bottom:1px solid #CBD5E1;">'
+                    f'<td style="padding:7px 12px; text-align:left;">{lbl}</td>'
+                    f'<td style="padding:7px 12px; text-align:right;">₹ {val:,.2f}</td>'
+                    f'<td style="padding:7px 10px; text-align:right;">{g_pct:.2f}%</td>'
+                    f'<td style="padding:7px 10px; text-align:right;">{n_pct:.2f}%</td>'
+                    "</tr>"
+                )
+
+            _html(f"""
+            <div class="card-box">
+                <table style="width:100%; border-collapse:collapse; font-size:13px; border:1px solid #94A3B8;">
+                    <thead>
+                        <tr style="background:#2F75B5; color:#FFFFFF; font-weight:800; font-size:14px;">
+                            <th style="padding:9px 12px; text-align:left;">Myntra</th>
+                            <th colspan="3" style="padding:9px 12px; text-align:center;">{sel_period}</th>
+                        </tr>
+                        <tr style="background:#D9F5F5; color:#0F172A; font-weight:800; border-bottom:2px solid #475569;">
+                            <th style="padding:7px 12px; text-align:left;"></th>
+                            <th style="padding:7px 12px; text-align:right;">Myntra Sale</th>
+                            <th style="padding:7px 10px; text-align:right;">Gross %</th>
+                            <th style="padding:7px 10px; text-align:right;">Net %</th>
+                        </tr>
+                    </thead>
+                    <tbody>{"".join(rows_html)}</tbody>
+                </table>
+            </div>
+            """)
+
+            # Render 6-Row Separate Order KPIs Table (No MoM %, Delivered at Bottom)
+            kpi_html_rows = []
+            for lbl, cnt, st_tag in kpi_rows:
+                sh_pct = (cnt / k_tot * 100.0) if k_tot > 0 else 0.0
+                if st_tag == "aqua":
+                    tr_s = "background:#D9F5F5; color:#0F172A; font-weight:800;"
+                elif st_tag == "green":
+                    tr_s = "background:#D9EAD3; color:#144B23; font-weight:800;"
+                elif st_tag == "red":
+                    tr_s = "color:#DC2626; font-weight:700;"
+                else:
+                    tr_s = "color:#A05A00; font-weight:700;"
+                kpi_html_rows.append(
+                    f'<tr style="{tr_s} border-bottom:1px solid #CBD5E1;">'
+                    f'<td style="padding:7px 12px; text-align:left;">{lbl}</td>'
+                    f'<td style="padding:7px 12px; text-align:right;">{cnt:,}</td>'
+                    f'<td style="padding:7px 12px; text-align:right;">{sh_pct:.2f}%</td>'
+                    "</tr>"
+                )
+
+            _html(f"""
+            <div class="card-box">
+                <table style="width:100%; border-collapse:collapse; font-size:13px; border:1px solid #94A3B8;">
+                    <thead>
+                        <tr style="background:#2F75B5; color:#FFFFFF; font-weight:800; border-bottom:2px solid #475569;">
+                            <th style="padding:8px 12px; text-align:left;">Order KPIs ({sel_period})</th>
+                            <th style="padding:8px 12px; text-align:right;">Count</th>
+                            <th style="padding:8px 12px; text-align:right;">Share %</th>
+                        </tr>
+                    </thead>
+                    <tbody>{"".join(kpi_html_rows)}</tbody>
+                </table>
+            </div>
+            """)
+
+        with d_right:
+            _html(f'<div class="card-box"><div class="card-title">💸 Myntra Expenses & Taxes Breakdown ({sel_period})</div>')
+            exp_labels = ["Commission Fee", "All Taxes", "Logistic Charge", "Marketing", "Other Charges"]
+            exp_vals = [comm_fee, all_taxes, logi_chg, mkt_fee, oth_chg]
+            fig_exp = go.Figure(go.Bar(
+                x=exp_labels,
+                y=exp_vals,
+                marker=dict(color=["#2F75B5", "#6366F1", "#0EA5E9", "#F59E0B", "#94A3B8"], cornerradius=6),
+                text=[f"₹{v:,.0f}" for v in exp_vals],
+                textposition="outside",
+                cliponaxis=False,
+            ))
+            _style_fig(fig_exp, height=340, margins=dict(l=12, r=12, t=26, b=30), showlegend=False)
+            fig_exp.update_yaxes(range=[0, max(max(exp_vals) * 1.28, 100.0)])
+            st.plotly_chart(fig_exp, use_container_width=True, key="myn_exp_chart")
+            _html("</div>")
+
+            _html(f'<div class="card-box"><div class="card-title">🍩 Order KPI Split ({sel_period})</div>')
+            pie_lbls = ["Total Successful Delivered", "RTO", "Customer Returned", "Customer Exchange", "In-Transit"]
+            pie_vals = [k_deliv, k_rto, k_ret, k_exch, k_intr]
+            if sum(pie_vals) > 0:
+                st.plotly_chart(
+                    _make_donut_fig(
+                        pie_lbls, pie_vals,
+                        ["#10B981", "#EF4444", "#F59E0B", "#8B5CF6", "#0EA5E9"],
+                        f"<b>{k_tot:,}</b><br>Orders",
+                    ),
+                    use_container_width=True,
+                    key="myn_kpi_donut",
+                )
+            else:
+                st.info("No orders in selected month.")
+            _html("</div>")
+
+    # Build monthly cohort table for Tab 1 charts
+    if not p_df.empty:
+        monthly = p_df.groupby(["Year_Month", "Month_Label"], as_index=False).agg(
+            Units=("Unit_Key", "count"),
+            Orders=("Unique_Order_Key", "nunique"),
+            Gross=("seller_paid_amount", "sum"),
+            Net=("seller_paid_amount", lambda s: s[p_df.loc[s.index, "Final_Status"] == "Delivered"].sum()),
+            Delivered=("Final_Status", lambda s: (s == "Delivered").sum()),
+            RTO=("Final_Status", lambda s: (s == "RTO").sum()),
+            RTO_Amt=("seller_paid_amount", lambda s: s[p_df.loc[s.index, "Final_Status"] == "RTO"].sum()),
+            Cust_Return=("Final_Status", lambda s: (s == "Customer Return").sum()),
+            CR_Amt=("seller_paid_amount", lambda s: s[p_df.loc[s.index, "Final_Status"] == "Customer Return"].sum()),
+            Exchange=("Final_Status", lambda s: (s == "Exchange").sum()),
+            In_Transit=("Final_Status", lambda s: (s == "In Transit").sum()),
+        ).sort_values("Year_Month").reset_index(drop=True)
+        monthly["RTO_%"] = np.where(monthly["Units"] > 0, (monthly["RTO"] / monthly["Units"] * 100.0).round(1), 0.0)
+        monthly["CR_%"] = np.where((monthly["Delivered"] + monthly["Cust_Return"]) > 0, (monthly["Cust_Return"] / (monthly["Delivered"] + monthly["Cust_Return"]) * 100.0).round(1), 0.0)
+        two_col_summary = (
+            p_df.groupby(["order_item_status_clean", "return_type_clean", "Final_Status"], as_index=False)
+            .agg(Units=("Unit_Key", "count"), Unique_Orders=("Unique_Order_Key", "nunique"), Gross_Seller_Paid=("seller_paid_amount", "sum"))
+            .sort_values("Units", ascending=False).reset_index(drop=True)
+        )
+        two_col_summary["Gross_Seller_Paid"] = two_col_summary["Gross_Seller_Paid"].round(2)
+    else:
+        monthly, two_col_summary = pd.DataFrame(), pd.DataFrame()
+
     with tab1:
-        c_left, c_right = st.columns([1.85, 1.15])
-        with c_left:
-            _html('<div class="card-box"><div class="card-title">📊 Daily Unique Orders & Seller Paid Revenue Trend</div>')
-            p_df["Order_Date_Only"] = p_df["order_date_dt"].dt.date
-            daily = (
-                p_df.groupby("Order_Date_Only")
-                .agg(Orders=("Unique_Order_Key", "nunique"), Revenue=("seller_paid_amount", "sum"))
-                .reset_index()
-                .sort_values("Order_Date_Only")
-            )
-            daily["Date_Label"] = pd.to_datetime(daily["Order_Date_Only"]).dt.strftime("%d %b")
-            daily["Rev_Lakhs"] = (daily["Revenue"] / 1e5).round(2)
-            daily["AOV"] = np.where(daily["Orders"] > 0, daily["Revenue"] / daily["Orders"], 0.0)
-            daily["Custom_Hover"] = [
-                f"₹{rev:,.2f} (₹{rev/1e5:.2f}L) | AOV: ₹{aov_v:,.0f}"
-                for rev, aov_v in zip(daily["Revenue"], daily["AOV"])
-            ]
+        if not pnl_monthly_df.empty:
+            c_l, c_r = st.columns([1.15, 1.0])
+            with c_l:
+                _html('<div class="card-box"><div class="card-title">💰 Monthly Total Sale vs. Net Sale vs. Net Payout (Master P&L)</div>')
+                fig_mpnl = go.Figure()
+                fig_mpnl.add_trace(go.Bar(x=pnl_monthly_df["Month_Label"], y=pnl_monthly_df["Total_Sale"], name="Total Sale (₹)", marker=dict(color="#4F46E5", cornerradius=5)))
+                fig_mpnl.add_trace(go.Bar(x=pnl_monthly_df["Month_Label"], y=pnl_monthly_df["Net_Sale"], name="Net Sale (₹)", marker=dict(color="#0EA5E9", cornerradius=5)))
+                fig_mpnl.add_trace(go.Bar(x=pnl_monthly_df["Month_Label"], y=pnl_monthly_df["Net_Payout"], name="Net Payout (₹)", marker=dict(color="#10B981", cornerradius=5)))
+                _style_fig(fig_mpnl, height=360, hovermode="x unified")
+                fig_mpnl.update_layout(barmode="group", bargap=0.22)
+                st.plotly_chart(fig_mpnl, use_container_width=True, key="myn_m_pnl_bar")
+                _html("</div>")
 
-            fig_dual = make_subplots(specs=[[{"secondary_y": True}]])
-            fig_dual.add_trace(
-                go.Bar(
-                    x=daily["Date_Label"],
-                    y=daily["Orders"],
-                    name="Unique Orders",
-                    marker=dict(color="#6366F1", cornerradius=6),
-                    opacity=0.88,
-                    text=daily["Orders"],
-                    textposition="outside",
-                    cliponaxis=False,
-                    textfont=dict(size=10, color="#312E81", family="Plus Jakarta Sans"),
-                    hovertemplate="<b>%{x}</b><br>Unique Orders: %{y:,}<extra></extra>",
-                ),
-                secondary_y=False,
-            )
-            fig_dual.add_trace(
-                go.Scatter(
-                    x=daily["Date_Label"],
-                    y=daily["Rev_Lakhs"],
-                    name="Revenue (₹ Lakhs)",
-                    mode="lines+markers",
-                    fill="tozeroy",
-                    fillcolor="rgba(236, 72, 153, 0.08)",
-                    line=dict(color="#EC4899", width=3, shape="spline"),
-                    marker=dict(size=7, color="#FFFFFF", line=dict(width=2.5, color="#EC4899")),
-                    customdata=daily["Custom_Hover"],
-                    hovertemplate="Revenue: %{customdata}<extra></extra>",
-                ),
-                secondary_y=True,
-            )
-            max_ord_y = max(float(daily["Orders"].max()) * 1.28, 5.0) if not daily.empty else 10.0
-            max_rev_y = max(float(daily["Rev_Lakhs"].max()) * 1.28, 0.5) if not daily.empty else 1.0
-            _style_fig(fig_dual, height=400, margins=dict(l=15, r=15, t=40, b=60), hovermode="x unified")
-            fig_dual.update_layout(bargap=0.28)
-            fig_dual.update_xaxes(tickangle=-45, tickfont=dict(size=11, color="#475569"), nticks=18)
-            fig_dual.update_yaxes(title_text="Unique Orders", range=[0, max_ord_y], secondary_y=False)
-            fig_dual.update_yaxes(title_text="Revenue (₹ Lakhs)", range=[0, max_rev_y], showgrid=False, secondary_y=True)
-            st.plotly_chart(fig_dual, use_container_width=True, key="my_dual")
+            with c_r:
+                _html('<div class="card-box"><div class="card-title">📉 Cohort Monthly RTO % vs. Customer Return %</div>')
+                if not monthly.empty:
+                    fig_tr = go.Figure()
+                    fig_tr.add_trace(go.Scatter(x=monthly["Month_Label"], y=monthly["CR_%"], name="Customer Return %", mode="lines+markers+text", line=dict(color="#F59E0B", width=3, shape="spline"), text=[f"{v:.1f}%" for v in monthly["CR_%"]], textposition="top center"))
+                    fig_tr.add_trace(go.Scatter(x=monthly["Month_Label"], y=monthly["RTO_%"], name="RTO %", mode="lines+markers+text", line=dict(color="#EF4444", width=3, shape="spline"), text=[f"{v:.1f}%" for v in monthly["RTO_%"]], textposition="bottom center"))
+                    _style_fig(fig_tr, height=360, hovermode="x unified")
+                    fig_tr.update_yaxes(range=[0, max(float(max(monthly["CR_%"].max(), monthly["RTO_%"].max())) * 1.32, 45.0)], ticksuffix="%")
+                    st.plotly_chart(fig_tr, use_container_width=True, key="myn_m_tr_line")
+                _html("</div>")
 
-            _html('<div style="font-size:14px; font-weight:700; color:#0F172A; margin-top:14px; margin-bottom:8px;">🔀 Combined Status (order_item_status + return_type)</div>')
-            comb_tbl = (
-                p_df.groupby("Combined_Status")
-                .agg(
-                    Unique_Orders=("Unique_Order_Key", "nunique"),
-                    Item_Rows=("Unique_Order_Key", "count"),
-                    Seller_Paid_INR=("seller_paid_amount", "sum"),
-                )
-                .reset_index()
-                .sort_values("Unique_Orders", ascending=False)
-            )
-            comb_tbl["Seller_Paid_INR"] = comb_tbl["Seller_Paid_INR"].round(2)
-
-            fig_comb = go.Figure(
-                go.Bar(
-                    y=comb_tbl["Combined_Status"][::-1],
-                    x=comb_tbl["Unique_Orders"][::-1],
-                    orientation="h",
-                    marker=dict(color="#7C3AED", cornerradius=8),
-                    text=comb_tbl["Unique_Orders"][::-1],
-                    textposition="outside",
-                    cliponaxis=False,
-                )
-            )
-            _style_fig(fig_comb, height=260, margins=dict(l=10, r=45, t=15, b=15), showlegend=False)
-            fig_comb.update_xaxes(range=[0, max(float(comb_tbl["Unique_Orders"].max()) * 1.25, 3.0)])
-            st.plotly_chart(fig_comb, use_container_width=True, key="my_comb")
-            _safe_dataframe(comb_tbl, use_container_width=True, height=200, hide_index=True)
-            _html("</div>")
-
-        with c_right:
-            _html('<div class="card-box"><div class="card-title">🎯 Order & Return Funnel (Unique Orders)</div>')
-            funnel_labels = ["Orders Created", "Dispatched", "Delivered", "Customer Returns", "RTO Count", "Exchanges"]
-            funnel_vals = [tot_ord, disp_cnt, deliv_cnt, cust_ret_cnt, rto_cnt, exch_cnt]
-            funnel_colors = ["#4F46E5", "#0EA5E9", "#10B981", "#E11D48", "#EF4444", "#8B5CF6"]
-            fig_fun = go.Figure(
-                go.Bar(
-                    y=funnel_labels[::-1],
-                    x=funnel_vals[::-1],
-                    orientation="h",
-                    marker=dict(color=funnel_colors[::-1], cornerradius=8),
-                    text=[f"<b>{v:,}</b>" for v in funnel_vals[::-1]],
-                    textposition="outside",
-                    cliponaxis=False,
-                    textfont=dict(size=12, color="#0F172A"),
-                )
-            )
-            _style_fig(fig_fun, height=400, margins=dict(l=10, r=60, t=20, b=20), showlegend=False)
-            fig_fun.update_xaxes(range=[0, max(funnel_vals + [1]) * 1.22])
-            fig_fun.update_yaxes(showgrid=False, tickfont=dict(size=12))
-            st.plotly_chart(fig_fun, use_container_width=True, key="my_fun")
-            _html("</div>")
+        _html('<div class="card-box"><div class="card-title">📋 All Months Master P&L Summary (Exact output_file Table)</div>')
+        if not pnl_monthly_df.empty:
+            m_disp = pnl_monthly_df[[
+                "Month_Label", "Disp_Units", "RTO_Units", "Ret_Units",
+                "Total_Sale", "RTO_Amt", "Return_Amt", "Net_Sale",
+                "Taxable_Amount", "Commission_Fee", "All_Taxes",
+                "Logistic_Charge", "Marketing", "Other_Charges", "Net_Payout",
+            ]].copy()
+            m_disp["Payout_%_(Net)"] = np.where(m_disp["Net_Sale"] > 0, (m_disp["Net_Payout"] / m_disp["Net_Sale"] * 100.0).round(2), 0.0)
+            _safe_dataframe(m_disp, use_container_width=True, height=250, hide_index=True)
+        _html("</div>")
 
     with tab2:
-        _html(f"""
-        <div class="sec-header-rto">
-            <div class="sec-title">🚚 Section 1: Myntra RTO & Customer Return Analysis (RTO: {rto_cnt:,} | Cust Return: {cust_ret_cnt:,})</div>
-            <div class="sec-sub">Reverse Status Donut & Day-Wise RTO + Customer Return Orders Trend</div>
-        </div>
-        """)
-        s1_mc1, s1_mc2 = st.columns([1.05, 1.45])
-        with s1_mc1:
-            _html('<div class="card-box"><div class="card-title">🍩 RTO Reverse Status (Donut)</div>')
-            if not rto_df.empty:
-                r_st = rto_df.groupby("Reverse_Status_Clean")["Unique_Order_Key"].nunique().reset_index(name="Count")
-                st.plotly_chart(
-                    _make_donut_fig(
-                        r_st["Reverse_Status_Clean"].tolist(),
-                        r_st["Count"].tolist(),
-                        ["#EF4444", "#F97316", "#F59E0B", "#0EA5E9", "#8B5CF6"],
-                        f"<b>{rto_cnt:,}</b><br>RTO",
-                    ),
-                    use_container_width=True,
-                    key="my_rto_dn",
-                )
-                _html(f'<div class="viz-info"><b>RTO Impact:</b> <b>{rto_cnt:,}</b> RTO orders ({rto_pct:.1f}% of dispatched) · Seller Value: <b>₹{rto_seller_rev:,.0f}</b>.</div>')
-            else:
-                st.info("No RTO orders in selected period.")
-            _html("</div>")
+        if p_df.empty:
+            st.info("No Order_Flow records for selected filters.")
+        else:
+            st_l, st_r = st.columns([1.3, 1.0])
+            with st_l:
+                _html('<div class="card-box"><div class="card-title">Top 10 States by Units (Red = High RTO >= 30%)</div>')
+                state_df = p_df.groupby("State_Full", as_index=False).agg(
+                    Units=("Unit_Key", "count"),
+                    Delivered=("Final_Status", lambda s: (s == "Delivered").sum()),
+                    RTO=("Final_Status", lambda s: (s == "RTO").sum()),
+                    Cust_Return=("Final_Status", lambda s: (s == "Customer Return").sum()),
+                    Total_Return=("Final_Status", lambda s: s.isin(["RTO", "Customer Return"]).sum()),
+                    Net_INR=("seller_paid_amount", lambda s: s[p_df.loc[s.index, "Final_Status"] == "Delivered"].sum()),
+                ).sort_values("Units", ascending=False).head(10).sort_values("Units", ascending=True).reset_index(drop=True)
+                state_df["RTO_%"] = np.where(state_df["Units"] > 0, (state_df["RTO"] / state_df["Units"] * 100.0).round(1), 0.0)
+                state_df["Return_%"] = np.where(state_df["Units"] > 0, (state_df["Total_Return"] / state_df["Units"] * 100.0).round(1), 0.0)
+                fig_st = go.Figure(go.Bar(
+                    y=state_df["State_Full"], x=state_df["Units"], orientation="h",
+                    customdata=state_df[["RTO", "Cust_Return", "Total_Return", "Return_%"]].to_numpy(),
+                    marker=dict(color=["#EF4444" if r >= 30.0 else "#2563EB" for r in state_df["RTO_%"]], cornerradius=6),
+                    text=[f"{int(u)} Units | {int(t)} Ret ({r:.1f}%)" for u, t, r in zip(state_df["Units"], state_df["Total_Return"], state_df["Return_%"])],
+                    textposition="outside", cliponaxis=False,
+                    hovertemplate="<b>%{y}</b><br>Units: %{x:,.0f}<br>RTO: %{customdata[0]:,.0f}<br>Customer Return: %{customdata[1]:,.0f}<br>Total Returns: %{customdata[2]:,.0f} (%{customdata[3]:.1f}%)<extra></extra>",
+                ))
+                _style_fig(fig_st, height=390, margins=dict(l=10, r=155, t=20, b=20), showlegend=False)
+                fig_st.update_xaxes(range=[0, max(float(state_df["Units"].max()) * 1.65, 5.0)])
+                st.plotly_chart(fig_st, use_container_width=True, key="myn_st_bar")
+                _html("</div>")
 
-        with s1_mc2:
-            _html('<div class="card-box"><div class="card-title">📅 Day-Wise RTO & Customer Return Orders Analysis</div>')
-            ret_rto_comb_df = p_df[is_rto_mask | is_cust_ret_mask].copy()
-            if not ret_rto_comb_df.empty and ret_rto_comb_df["order_date_dt"].notna().any():
-                d_mr = (
-                    ret_rto_comb_df.groupby(ret_rto_comb_df["order_date_dt"].dt.date)["Unique_Order_Key"]
-                    .nunique()
-                    .reset_index(name="Issue_Count")
-                    .sort_values("order_date_dt")
-                )
-                d_mr["Date_Lbl"] = pd.to_datetime(d_mr["order_date_dt"]).dt.strftime("%d %b")
-                fig_dmr = go.Figure()
-                fig_dmr.add_trace(
-                    go.Bar(
-                        x=d_mr["Date_Lbl"],
-                        y=d_mr["Issue_Count"],
-                        name="RTO + Cust Return",
-                        marker=dict(color="#FB7185", cornerradius=6),
-                        text=d_mr["Issue_Count"],
-                        textposition="outside",
-                        cliponaxis=False,
-                    )
-                )
-                fig_dmr.add_trace(
-                    go.Scatter(
-                        x=d_mr["Date_Lbl"],
-                        y=d_mr["Issue_Count"],
-                        name="Trend",
-                        mode="lines+markers",
-                        fill="tozeroy",
-                        fillcolor="rgba(225, 29, 72, 0.08)",
-                        line=dict(color="#E11D48", width=2.5, shape="spline"),
-                        marker=dict(size=6.5, color="#FFFFFF", line=dict(color="#E11D48", width=2)),
-                    )
-                )
-                _style_fig(fig_dmr, height=370, margins=dict(l=15, r=15, t=25, b=55), showlegend=False, hovermode="x unified")
-                fig_dmr.update_xaxes(tickangle=-45, nticks=18)
-                fig_dmr.update_yaxes(range=[0, max(float(d_mr["Issue_Count"].max()) * 1.32, 3.0)])
-                st.plotly_chart(fig_dmr, use_container_width=True, key="my_day_rr")
-                _html(f'<div class="viz-info"><b>Customer Returns:</b> <b>{cust_ret_cnt:,}</b> orders ({cust_ret_pct:.1f}%) · Seller Value: <b>₹{cust_ret_seller_rev:,.0f}</b>.</div>')
-            else:
-                st.info("No day-wise RTO or Customer Return orders in selected period.")
-            _html("</div>")
+            with st_r:
+                _html('<div class="card-box"><div class="card-title">🔍 Two-Column Status Summary</div>')
+                _safe_dataframe(two_col_summary, use_container_width=True, height=370, hide_index=True)
+                _html("</div>")
 
-        _html(f"""
-        <div class="sec-header-exch">
-            <div class="sec-title">🔄 Section 2: Myntra Exchange & Net Seller Paid Summary (Exchanges: {exch_cnt:,})</div>
-            <div class="sec-sub">Exchange Orders, Gross vs Deductions & Net Seller Paid Revenue</div>
-        </div>
-        """)
-        s2_mc1, s2_mc2 = st.columns([1.05, 1.45])
-        with s2_mc1:
-            _html('<div class="card-box"><div class="card-title">🍩 Return & Exchange Mix (Donut)</div>')
-            mix_lbls = ["RTO Orders", "Customer Returns", "Exchanges"]
-            mix_vals = [rto_cnt, cust_ret_cnt, exch_cnt]
-            if sum(mix_vals) > 0:
-                st.plotly_chart(
-                    _make_donut_fig(
-                        mix_lbls,
-                        mix_vals,
-                        ["#EF4444", "#EC4899", "#8B5CF6"],
-                        f"<b>{sum(mix_vals):,}</b><br>Rev/Exch",
-                    ),
-                    use_container_width=True,
-                    key="my_mix_dn",
-                )
-            else:
-                st.info("No RTO, Return or Exchange counts in selected period.")
-            _html("</div>")
-
-        with s2_mc2:
-            _html('<div class="card-box"><div class="card-title">💰 Net Seller Paid Revenue Summary</div>')
-            st.metric("Gross Seller Paid Amount", f"₹{seller_rev:,.2f}")
-            st.metric("Less: RTO + Customer Return Amount", f"₹{(rto_seller_rev + cust_ret_seller_rev):,.2f}")
-            st.metric("Net Seller Paid Revenue", f"₹{net_seller_rev:,.2f}")
-            st.caption(f"Active Exchange Orders: {exch_cnt:,} | Avg Order Value (AOV): ₹{aov:,.0f}")
-            _html("</div>")
-
-        m_ctrl = p_df.copy()
-        m_ctrl["_is_rto"] = is_rto_mask
-        m_ctrl["_is_cret"] = is_cust_ret_mask
-        m_ctrl["_is_exch"] = is_exch_mask
-        m_ctrl["_is_issue"] = is_rto_mask | is_cust_ret_mask | is_exch_mask
-
-        m_sku_grp = (
-            m_ctrl.groupby("SKU_Clean")
-            .agg(
-                Total_Orders=("Unique_Order_Key", "nunique"),
-                RTO_Orders=("Unique_Order_Key", lambda s: s[m_ctrl.loc[s.index, "_is_rto"]].nunique()),
-                Return_Orders=("Unique_Order_Key", lambda s: s[m_ctrl.loc[s.index, "_is_cret"] | m_ctrl.loc[s.index, "_is_exch"]].nunique()),
-                Total_Issue_Orders=("Unique_Order_Key", lambda s: s[m_ctrl.loc[s.index, "_is_issue"]].nunique()),
+            _html('<div class="sec-header-ctrl"><div class="sec-title">🎯 High-Return SKUs & Production Action Plan</div><div class="sec-sub">SKUs sorted by total RTO + Return issues</div></div>')
+            m_ctrl = p_df.copy()
+            m_ctrl["_is_rto"] = m_ctrl["Final_Status"] == "RTO"
+            m_ctrl["_is_ret"] = m_ctrl["Final_Status"].isin(["Customer Return", "Exchange"])
+            m_ctrl["_is_issue"] = m_ctrl["_is_rto"] | m_ctrl["_is_ret"]
+            sku_ctrl = m_ctrl.groupby("SKU_Clean", as_index=False).agg(
+                Total_Units=("Unit_Key", "count"), RTO_Units=("_is_rto", "sum"),
+                Return_Units=("_is_ret", "sum"), Total_Issues=("_is_issue", "sum"),
             )
-            .reset_index()
-            .rename(columns={"SKU_Clean": "SKU_Code"})
-        )
-        group_col_m = "Size_Clean" if m_ctrl["Size_Clean"].nunique() > 1 else "Article_Clean"
-        m_sz_grp = (
-            m_ctrl.groupby(group_col_m)
-            .agg(
-                Orders=("Unique_Order_Key", "nunique"),
-                Issues=("Unique_Order_Key", lambda s: s[m_ctrl.loc[s.index, "_is_issue"]].nunique()),
+            sku_ctrl["RTO_%"] = (sku_ctrl["RTO_Units"] / sku_ctrl["Total_Units"] * 100).round(1)
+            sku_ctrl["Return_%"] = (sku_ctrl["Return_Units"] / sku_ctrl["Total_Units"] * 100).round(1)
+            high_return = (sku_ctrl["Return_%"] >= 20.0) & (sku_ctrl["Return_Units"] >= 2)
+            high_rto = (sku_ctrl["RTO_%"] >= 25.0) & (sku_ctrl["RTO_Units"] >= 2)
+            both_risks = high_return & high_rto
+            sku_ctrl["Priority"] = np.select(
+                [both_risks, high_return | high_rto],
+                ["P1 - Critical", "P2 - Review"],
+                default="P3 - Monitor",
             )
-            .reset_index()
-        )
-        _render_rto_return_control_section(
-            sku_df=m_sku_grp,
-            size_df=m_sz_grp,
-            sku_col_name="SKU_Code",
-            size_col_name=group_col_m,
-            rto_col_name="RTO_Orders",
-            ret_col_name="Return_Orders",
-            issue_col_name="Total_Issue_Orders",
-            total_ord_col_name="Total_Orders",
-            start_date=start_date,
-            end_date=end_date,
-            key_prefix="myn",
-        )
+            sku_ctrl["Action"] = np.select(
+                [both_risks, high_return, high_rto],
+                [
+                    "Review fit/quality and COD/listing together",
+                    "Review size chart, fit, and product quality",
+                    "Check COD, listing accuracy, and delivery issues",
+                ],
+                default="Monitor next month; no immediate action",
+            )
+            sku_ctrl["_Priority_Order"] = sku_ctrl["Priority"].map({
+                "P1 - Critical": 1, "P2 - Review": 2, "P3 - Monitor": 3,
+            })
+            sku_ctrl = sku_ctrl.sort_values(
+                ["_Priority_Order", "Total_Issues", "Return_%", "RTO_%"],
+                ascending=[True, False, False, False],
+            ).drop(columns="_Priority_Order")
+            _safe_dataframe(sku_ctrl, use_container_width=True, height=280, hide_index=True)
 
     with tab3:
-        p1, p2 = st.columns([1.2, 1])
-        with p1:
-            _html('<div class="card-box"><div class="card-title">🏆 Top 7 SKUs by Unique Orders</div>')
-            top_sku = p_df.groupby("SKU_Clean")["Unique_Order_Key"].nunique().sort_values(ascending=False).head(7)
-            if not top_sku.empty:
-                mv = top_sku.max()
-                for rank, (sku, cnt) in enumerate(top_sku.items(), start=1):
-                    pct = cnt / mv * 100
-                    _html(f'<div class="prod-row"><div class="prod-meta"><span>#{rank} &nbsp;{sku}</span><span style="color:#DB2777;">{cnt:,} ord</span></div><div class="prod-track"><div class="prod-fill" style="width:{pct:.1f}%;"></div></div></div>')
-            _html("</div>")
+        if p_df.empty:
+            st.info("No category or SKU records for selected filters.")
+        else:
+            cat_l, cat_r = st.columns([1.2, 1.0])
+            with cat_l:
+                _html('<div class="card-box"><div class="card-title">👗 Category-wise Units: Delivered vs. RTO vs. Return</div>')
+                cat_df = p_df.groupby("Article_Clean", as_index=False).agg(
+                    Units=("Unit_Key", "count"),
+                    Delivered=("Final_Status", lambda s: (s == "Delivered").sum()),
+                    RTO=("Final_Status", lambda s: (s == "RTO").sum()),
+                    Cust_Return=("Final_Status", lambda s: (s == "Customer Return").sum()),
+                ).sort_values("Units", ascending=False)
+                fig_cat = go.Figure()
+                fig_cat.add_trace(go.Bar(x=cat_df["Article_Clean"], y=cat_df["Delivered"], name="Delivered", marker=dict(color="#10B981", cornerradius=6), text=cat_df["Delivered"], textposition="outside", cliponaxis=False))
+                fig_cat.add_trace(go.Bar(x=cat_df["Article_Clean"], y=cat_df["RTO"], name="RTO", marker=dict(color="#EF4444", cornerradius=6), text=cat_df["RTO"], textposition="outside", cliponaxis=False))
+                fig_cat.add_trace(go.Bar(x=cat_df["Article_Clean"], y=cat_df["Cust_Return"], name="Customer Return", marker=dict(color="#F59E0B", cornerradius=6), text=cat_df["Cust_Return"], textposition="outside", cliponaxis=False))
+                _style_fig(fig_cat, height=360, hovermode="x unified")
+                fig_cat.update_layout(barmode="group", bargap=0.22)
+                fig_cat.update_yaxes(range=[0, max(float(cat_df["Delivered"].max()) * 1.28, 5.0)])
+                st.plotly_chart(fig_cat, use_container_width=True, key="myn_cat_bar")
+                _html("</div>")
 
-        with p2:
-            _html('<div class="card-box"><div class="card-title">👗 Article Types (Unique Orders)</div>')
-            art_df = (
-                p_df.groupby("Article_Clean")["Unique_Order_Key"]
-                .nunique()
-                .reset_index(name="Orders")
-                .sort_values("Orders", ascending=False)
-            )
-            art_palette = ["#8B5CF6", "#7C3AED", "#6366F1", "#4F46E5", "#0EA5E9", "#06B6D4", "#10B981"]
-            fig_art = go.Figure(
-                go.Bar(
-                    x=art_df["Article_Clean"],
-                    y=art_df["Orders"],
-                    marker=dict(color=art_palette[: len(art_df)], cornerradius=8),
-                    text=art_df["Orders"],
-                    textposition="outside",
-                    cliponaxis=False,
-                )
-            )
-            _style_fig(fig_art, height=310, margins=dict(l=10, r=10, t=25, b=10), showlegend=False)
-            fig_art.update_yaxes(range=[0, max(float(art_df["Orders"].max()) * 1.25, 3.0)])
-            st.plotly_chart(fig_art, use_container_width=True, key="my_art")
-            _html("</div>")
+            with cat_r:
+                _html('<div class="card-box"><div class="card-title">🏆 Top 10 SKUs by Units & Net Revenue</div>')
+                sku_tbl = p_df.groupby(["SKU_Clean", "Article_Clean"], as_index=False).agg(
+                    Units=("Unit_Key", "count"),
+                    Delivered=("Final_Status", lambda s: (s == "Delivered").sum()),
+                    RTO=("Final_Status", lambda s: (s == "RTO").sum()),
+                    Cust_Return=("Final_Status", lambda s: (s == "Customer Return").sum()),
+                    Net_INR=("seller_paid_amount", lambda s: s[p_df.loc[s.index, "Final_Status"] == "Delivered"].sum()),
+                ).sort_values("Units", ascending=False).head(10)
+                sku_tbl["Net_INR"] = sku_tbl["Net_INR"].round(0)
+                _safe_dataframe(sku_tbl, use_container_width=True, height=350, hide_index=True)
+                _html("</div>")
 
     with tab4:
-        st.markdown(f"#### 📋 Filtered Myntra Orders ({tot_ord:,} Unique Orders / {tot_rows:,} Rows)")
+        st.markdown(f"#### 🧾 Audit_Log — Order-by-Order RTO & Return Proof ({sel_period})")
+        _safe_dataframe(audit_sub, use_container_width=True, height=280, hide_index=True)
+
         tbl_cols = [
-            c
-            for c in [
-                "order_number",
-                "sale_order_code",
-                "Order_Create_Date",
-                "order_date",
-                "order_item_status",
-                "return_type",
-                "Combined_Status",
-                "return_status",
-                "product_sku_code",
-                "article_type",
-                "seller_paid_amount",
-                "discount_amount",
-                "delivery_charges",
+            c for c in [
+                "order_number", "sale_order_code", "item_id", "invoice_number",
+                "Order_Create_Date", "Year_Month", "Payment_Mode", "order_item_status", "return_type",
+                "Final_Status", "product_sku_code", "article_type",
+                "State_Full", "seller_paid_amount", "commission_total_amount",
             ]
             if c in p_df.columns
         ]
-        _safe_dataframe(p_df[tbl_cols], use_container_width=True, height=360, hide_index=True)
-        st.download_button(
-            "⬇️ Download Filtered Myntra Data CSV",
-            p_df[tbl_cols].to_csv(index=False).encode("utf-8"),
-            f"myntra_analysis_{start_date}_{end_date}.csv",
-            "text/csv",
-            key="dl_myn_csv",
-        )
+        st.markdown(f"#### 📋 Order_Flow Detail ({sel_period})")
+        _safe_dataframe(p_df[tbl_cols] if not p_df.empty else pd.DataFrame(), use_container_width=True, height=260, hide_index=True)
 
-
-# ==============================================================================
-# 9. PAGE 4: NYKAA ANALYSIS (BANNER ON TOP + RTO & RETURN CONTROL AT BOTTOM)
-# ==============================================================================
+        dl1, dl2 = st.columns(2)
+        with dl1:
+            st.download_button(
+                "📊 Download Myntra Master Report (Excel)",
+                data=_to_excel_bytes({
+                    "Final_Dashboard_PnL": pnl_export_df,
+                    "Order_KPIs": kpi_export_df,
+                    "Monthly_PnL_Summary": pnl_monthly_df,
+                    "Audit_Log": audit_sub,
+                    "Order_Flow": p_df[tbl_cols] if not p_df.empty else pd.DataFrame(),
+                }),
+                file_name=f"Myntra_Master_Dashboard_{sel_period.replace(' ', '_')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_myn_master_xlsx",
+            )
+        with dl2:
+            st.download_button(
+                "⬇️ Download Audit_Log CSV",
+                audit_sub.to_csv(index=False).encode("utf-8"),
+                f"myntra_audit_log_{sel_period.replace(' ', '_')}.csv",
+                "text/csv",
+                key="dl_myn_audit_csv",
+            )
 
 def render_nykaa_page():
   if nykaa_src is None:
