@@ -6651,13 +6651,12 @@ def render_myntra_page():
         st.warning(f"File `{MYNTRA_CONSOLIDATED_NAME}` has no Order_Flow or Dispatch rows.")
         return
 
-    # Include every month present in either the master P&L sheets or Order_Flow.
-    month_values = set()
-    if not pnl_monthly_df.empty and "Year_Month" in pnl_monthly_df.columns:
-        month_values.update(pnl_monthly_df["Year_Month"].dropna().astype(str).tolist())
-    if not df_all.empty and "Year_Month" in df_all.columns:
-        month_values.update(df_all["Year_Month"].dropna().astype(str).tolist())
-    avail_months = sorted(month_values, reverse=True)
+    # Available months from Master P&L (Dispatch) or Order_Flow
+    if not pnl_monthly_df.empty:
+        avail_months = sorted(pnl_monthly_df["Year_Month"].dropna().unique().tolist(), reverse=True)
+    else:
+        avail_months = sorted(df_all["Year_Month"].dropna().unique().tolist(), reverse=True)
+
     month_label_map = {
         ym: pd.Period(ym, freq="M").strftime("%b %Y").upper() for ym in avail_months
     }
@@ -7018,11 +7017,9 @@ def render_myntra_page():
                 state_df["Return_%"] = np.where(state_df["Units"] > 0, (state_df["Total_Return"] / state_df["Units"] * 100.0).round(1), 0.0)
                 fig_st = go.Figure(go.Bar(
                     y=state_df["State_Full"], x=state_df["Units"], orientation="h",
-                    customdata=state_df[["RTO", "Cust_Return", "Total_Return", "Return_%"]].to_numpy(),
                     marker=dict(color=["#EF4444" if r >= 30.0 else "#2563EB" for r in state_df["RTO_%"]], cornerradius=6),
                     text=[f"{int(u)} Units | {int(t)} Ret ({r:.1f}%)" for u, t, r in zip(state_df["Units"], state_df["Total_Return"], state_df["Return_%"])],
                     textposition="outside", cliponaxis=False,
-                    hovertemplate="<b>%{y}</b><br>Units: %{x:,.0f}<br>RTO: %{customdata[0]:,.0f}<br>Customer Return: %{customdata[1]:,.0f}<br>Total Returns: %{customdata[2]:,.0f} (%{customdata[3]:.1f}%)<extra></extra>",
                 ))
                 _style_fig(fig_st, height=390, margins=dict(l=10, r=155, t=20, b=20), showlegend=False)
                 fig_st.update_xaxes(range=[0, max(float(state_df["Units"].max()) * 1.65, 5.0)])
@@ -7045,31 +7042,11 @@ def render_myntra_page():
             )
             sku_ctrl["RTO_%"] = (sku_ctrl["RTO_Units"] / sku_ctrl["Total_Units"] * 100).round(1)
             sku_ctrl["Return_%"] = (sku_ctrl["Return_Units"] / sku_ctrl["Total_Units"] * 100).round(1)
-            high_return = (sku_ctrl["Return_%"] >= 20.0) & (sku_ctrl["Return_Units"] >= 2)
-            high_rto = (sku_ctrl["RTO_%"] >= 25.0) & (sku_ctrl["RTO_Units"] >= 2)
-            both_risks = high_return & high_rto
-            sku_ctrl["Priority"] = np.select(
-                [both_risks, high_return | high_rto],
-                ["P1 - Critical", "P2 - Review"],
-                default="P3 - Monitor",
+            sku_ctrl["Action"] = np.where(
+                (sku_ctrl["Return_%"] >= 20.0) & (sku_ctrl["Return_Units"] >= 2), "⚠️ Review Size Chart & Fit",
+                np.where((sku_ctrl["RTO_%"] >= 25.0) & (sku_ctrl["RTO_Units"] >= 2), "🚨 High RTO — Check COD & Listing", "✅ Monitor / Healthy"),
             )
-            sku_ctrl["Action"] = np.select(
-                [both_risks, high_return, high_rto],
-                [
-                    "Review fit/quality and COD/listing together",
-                    "Review size chart, fit, and product quality",
-                    "Check COD, listing accuracy, and delivery issues",
-                ],
-                default="Monitor next month; no immediate action",
-            )
-            sku_ctrl["_Priority_Order"] = sku_ctrl["Priority"].map({
-                "P1 - Critical": 1, "P2 - Review": 2, "P3 - Monitor": 3,
-            })
-            sku_ctrl = sku_ctrl.sort_values(
-                ["_Priority_Order", "Total_Issues", "Return_%", "RTO_%"],
-                ascending=[True, False, False, False],
-            ).drop(columns="_Priority_Order")
-            _safe_dataframe(sku_ctrl, use_container_width=True, height=280, hide_index=True)
+            _safe_dataframe(sku_ctrl.sort_values(["Total_Issues", "Return_%"], ascending=False), use_container_width=True, height=280, hide_index=True)
 
     with tab3:
         if p_df.empty:
