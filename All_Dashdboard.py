@@ -2664,6 +2664,46 @@ def render_combined_channels_page():
       ),
   }
 
+  # Exhibition net sale in the combined hub includes its own operating expenses.
+  # Keep expenses separate from B2B by matching the expense Channel_Name.
+  def _exhibition_expenses_for_window(window_start, window_end):
+    empty_by_day = pd.Series(dtype=float)
+    if (
+        df_exhib_exp is None
+        or df_exhib_exp.empty
+        or "Date_dt" not in df_exhib_exp.columns
+        or "Amount" not in df_exhib_exp.columns
+        or "Channel_Name" not in df_exhib_exp.columns
+    ):
+      return 0.0, empty_by_day
+    channel_names = df_exhib_exp["Channel_Name"].fillna("").astype(str).str.strip()
+    mask = (
+        df_exhib_exp["Date_dt"].notna()
+        & (df_exhib_exp["Date_dt"].dt.date >= window_start)
+        & (df_exhib_exp["Date_dt"].dt.date <= window_end)
+        & channel_names.str.contains("exhibition", case=False, na=False)
+    )
+    expense_rows = df_exhib_exp.loc[mask].copy()
+    if expense_rows.empty:
+      return 0.0, empty_by_day
+    expense_rows["_expense_date"] = expense_rows["Date_dt"].dt.date
+    expense_by_day = expense_rows.groupby("_expense_date")["Amount"].sum()
+    return float(expense_rows["Amount"].sum()), expense_by_day
+
+  exhibition_expenses, exhibition_expenses_by_day = _exhibition_expenses_for_window(
+      start_date, end_date
+  )
+  previous_exhibition_expenses, _ = _exhibition_expenses_for_window(
+      prev_start, prev_end
+  )
+  cur_map["Exhibition"]["net_rev"] -= exhibition_expenses
+  prv_map["Exhibition"]["net_rev"] -= previous_exhibition_expenses
+  exhibition_daily = cur_map["Exhibition"].get("daily")
+  if exhibition_daily is not None and not exhibition_daily.empty:
+    exhibition_daily["Net_Revenue"] -= exhibition_daily["Date"].map(
+        exhibition_expenses_by_day
+    ).fillna(0.0)
+
   active_cur = [cur_map[ch] for ch in sel_channels]
   active_prv = [prv_map[ch] for ch in sel_channels]
 
@@ -2839,7 +2879,7 @@ def render_combined_channels_page():
         & (df_exhib_exp["Date_dt"].dt.date <= end_date)
     ]
     total_operating_expenses = float(expense_period["Amount"].sum())
-    expenses_loaded = True
+    expenses_loaded = not expense_period.empty
 
   top_rev_row = ch_summary_df.sort_values(
       "Net_Revenue_INR", ascending=False
@@ -2865,11 +2905,11 @@ def render_combined_channels_page():
   _html(f"""
     <div class="sec-header-rev">
         <div class="sec-title">💰 Chart 1: Combined Gross Revenue vs. Net Revenue (Gross: ₹{tot_gross_rev:,.2f} | Net: ₹{tot_net_rev:,.2f})</div>
-        <div class="sec-sub">Daily Gross vs. Net Revenue Trend + Channel-Wise Gross & Net Revenue Breakdown (Native Channel Deduction Rules)</div>
+        <div class="sec-sub">Daily Gross vs. Net Revenue Trend + Channel-Wise Gross, Net Revenue, Total Expenses & Offline Net Profit</div>
     </div>
     """)
 
-  r_col1, r_col2 = st.columns([1.65, 1.15])
+  r_col1, r_col2 = st.container(), st.container()
   with r_col1:
     _html(
         '<div class="card-box"><div class="card-title">📊 Daily Combined Gross'
@@ -2936,9 +2976,11 @@ def render_combined_channels_page():
   with r_col2:
     _html(
         '<div class="card-box"><div class="card-title">🏪 Channel-Wise Gross'
-        " vs. Net Revenue + Total Expenses</div>"
+        " vs. Net Revenue, Total Expenses & Net Profit</div>"
     )
     fig_ch_gn = go.Figure()
+    offline_net_revenue = float(cur_map["Exhibition"]["net_rev"] + cur_map["B2B"]["net_rev"])
+    offline_net_profit = offline_net_revenue - total_operating_expenses + exhibition_expenses
     fig_ch_gn.add_trace(
         go.Bar(
             x=ch_summary_df["Channel"],
@@ -2970,7 +3012,7 @@ def render_combined_channels_page():
     if offline_channels_selected and expenses_loaded:
       fig_ch_gn.add_trace(
           go.Bar(
-              x=["Total Expenses"],
+              x=["Exhibition + B2B Total"],
               y=[total_operating_expenses],
               name="Total Expenses (Exhibition + B2B)",
               marker=dict(color="#EF4444", cornerradius=7),
@@ -2981,9 +3023,24 @@ def render_combined_channels_page():
           )
       )
 
+    if offline_channels_selected and expenses_loaded:
+      fig_ch_gn.add_trace(
+          go.Bar(
+              x=["Exhibition + B2B Total"],
+              y=[offline_net_profit],
+              name="Net Profit (Exhibition + B2B)",
+              marker=dict(color="#8B5CF6", cornerradius=7),
+              text=[f"INR {offline_net_profit:,.0f}"],
+              textposition="outside",
+              cliponaxis=False,
+              hovertemplate="Offline Net Profit: INR %{y:,.2f}<extra></extra>",
+          )
+      )
+    min_ch_rev = min(offline_net_profit, 0.0) * 1.2 if offline_channels_selected and expenses_loaded else 0.0
     max_ch_rev = max(
         float(ch_summary_df["Gross_Revenue_INR"].max()) * 1.28,
         total_operating_expenses * 1.28,
+        max(offline_net_profit, 0.0) * 1.28 if expenses_loaded else 0.0,
         100.0
     )
     _style_fig(
@@ -2993,7 +3050,7 @@ def render_combined_channels_page():
         hovermode="x unified",
     )
     fig_ch_gn.update_layout(barmode="group", bargap=0.28)
-    fig_ch_gn.update_yaxes(range=[0, max_ch_rev])
+    fig_ch_gn.update_yaxes(range=[min_ch_rev, max_ch_rev])
     st.plotly_chart(
         fig_ch_gn, use_container_width=True, key="comb_ch_gn_chart"
     )
