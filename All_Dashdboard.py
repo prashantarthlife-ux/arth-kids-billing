@@ -2975,105 +2975,78 @@ def render_combined_channels_page():
 
   with r_col2:
     _html(
-        '<div class="card-box"><div class="card-title">All Channels Month-wise Gross Sale, Net Sale & Expenses</div>'
+        '<div class="card-box"><div class="card-title">All Channels Month-wise Total Gross Sale, Net Sale & Expenses</div>'
     )
     month_periods = pd.period_range(start=start_date, end=end_date, freq="M")
-    month_labels = {period: period.strftime("%b %Y") for period in month_periods}
-    chart_rows = []
-    channel_order = [
-        channel for channel in ["Shopify", "Myntra", "Nykaa", "B2B", "Exhibition"]
-        if channel in cur_map
-    ]
-    expenses_for_chart = (
-        df_exhib_exp[
-            df_exhib_exp["Date_dt"].notna()
-            & (df_exhib_exp["Date_dt"].dt.date >= start_date)
-            & (df_exhib_exp["Date_dt"].dt.date <= end_date)
-        ].copy()
-        if (
-            df_exhib_exp is not None
-            and not df_exhib_exp.empty
-            and "Date_dt" in df_exhib_exp.columns
-            and "Amount" in df_exhib_exp.columns
-        )
-        else pd.DataFrame(columns=["Date_dt", "Amount", "Channel_Name"])
-    )
-    if not expenses_for_chart.empty:
-      expenses_for_chart["Month_Period"] = expenses_for_chart["Date_dt"].dt.to_period("M")
-      expense_channel_names = (
-          expenses_for_chart["Channel_Name"].fillna("").astype(str)
-          if "Channel_Name" in expenses_for_chart.columns
-          else pd.Series("", index=expenses_for_chart.index)
+    monthly_chart = pd.DataFrame({"Month_Period": month_periods})
+    monthly_chart["Gross_Sale"] = 0.0
+    monthly_chart["Base_Net_Sale"] = 0.0
+    monthly_chart["Total_Expenses"] = 0.0
+
+    # Add each channel's native daily gross/net values into the monthly totals.
+    # Exhibition net already has Exhibition expenses deducted earlier, so add
+    # them back here before deducting all recorded expenses exactly once below.
+    for channel in ["Shopify", "Myntra", "Nykaa", "B2B", "Exhibition"]:
+      daily_channel = cur_map.get(channel, {}).get("daily")
+      if daily_channel is None or daily_channel.empty:
+        continue
+      month_daily = daily_channel.copy()
+      month_daily["Month_Period"] = pd.to_datetime(month_daily["Date"]).dt.to_period("M")
+      if channel == "Exhibition":
+        month_daily["Net_Revenue"] += month_daily["Date"].map(
+            exhibition_expenses_by_day
+        ).fillna(0.0)
+      sales_by_month = (
+          month_daily.groupby("Month_Period")
+          .agg(Gross_Sale=("Gross_Revenue", "sum"), Base_Net_Sale=("Net_Revenue", "sum"))
       )
-    else:
-      expense_channel_names = pd.Series(dtype=str)
+      monthly_chart["Gross_Sale"] += monthly_chart["Month_Period"].map(
+          sales_by_month["Gross_Sale"]
+      ).fillna(0.0)
+      monthly_chart["Base_Net_Sale"] += monthly_chart["Month_Period"].map(
+          sales_by_month["Base_Net_Sale"]
+      ).fillna(0.0)
 
-    for month_period in month_periods:
-      for channel in channel_order:
-        channel_summary = cur_map[channel]
-        daily_channel = channel_summary.get("daily")
-        gross_sale = 0.0
-        base_net_sale = 0.0
-        if daily_channel is not None and not daily_channel.empty:
-          month_daily = daily_channel.copy()
-          month_daily["Month_Period"] = pd.to_datetime(month_daily["Date"]).dt.to_period("M")
-          month_daily = month_daily[month_daily["Month_Period"] == month_period]
-          if not month_daily.empty:
-            gross_sale = float(month_daily["Gross_Revenue"].sum())
-            base_net_sale = float(month_daily["Net_Revenue"].sum())
-            # Exhibition daily net already has Exhibition expenses deducted above;
-            # restore it here so this chart applies each channel's expense once.
-            if channel == "Exhibition":
-              exhibition_month_expense = float(
-                  month_daily["Date"].map(exhibition_expenses_by_day).fillna(0.0).sum()
-              )
-              base_net_sale += exhibition_month_expense
+    if (
+        df_exhib_exp is not None
+        and not df_exhib_exp.empty
+        and "Date_dt" in df_exhib_exp.columns
+        and "Amount" in df_exhib_exp.columns
+    ):
+      month_expenses = df_exhib_exp[
+          df_exhib_exp["Date_dt"].notna()
+          & (df_exhib_exp["Date_dt"].dt.date >= start_date)
+          & (df_exhib_exp["Date_dt"].dt.date <= end_date)
+      ].copy()
+      if not month_expenses.empty:
+        month_expenses["Month_Period"] = month_expenses["Date_dt"].dt.to_period("M")
+        expenses_by_month = month_expenses.groupby("Month_Period")["Amount"].sum()
+        monthly_chart["Total_Expenses"] = monthly_chart["Month_Period"].map(
+            expenses_by_month
+        ).fillna(0.0)
 
-        channel_expenses = 0.0
-        if not expenses_for_chart.empty and channel in ("Exhibition", "B2B"):
-          channel_mask = expense_channel_names.str.contains(
-              channel, case=False, na=False
-          )
-          channel_expenses = float(
-              expenses_for_chart.loc[
-                  (expenses_for_chart["Month_Period"] == month_period) & channel_mask,
-                  "Amount",
-              ].sum()
-          )
-        chart_rows.append({
-            "Month_Period": month_period,
-            "Month_Label": month_labels[month_period],
-            "Channel": channel,
-            "Gross_Sale": gross_sale,
-            "Net_Sale": base_net_sale - channel_expenses,
-            "Total_Expenses": channel_expenses,
-            "Category_Label": f"{channel}<br>{month_labels[month_period]}",
-        })
-
-    monthly_chart = pd.DataFrame(chart_rows)
+    monthly_chart["Net_Sale"] = (
+        monthly_chart["Base_Net_Sale"] - monthly_chart["Total_Expenses"]
+    )
+    monthly_chart["Month_Label"] = monthly_chart["Month_Period"].dt.strftime(
+        "%b %Y"
+    )
     fig_ch_gn = go.Figure()
     for value_col, trace_name, color in [
-        ("Gross_Sale", "Gross Sale (₹)", "#4F46E5"),
-        ("Net_Sale", "Net Sale (after channel expenses) (₹)", "#10B981"),
+        ("Gross_Sale", "Total Gross Sale (₹)", "#4F46E5"),
+        ("Net_Sale", "Total Net Sale (after expenses) (₹)", "#10B981"),
         ("Total_Expenses", "Total Expenses (₹)", "#EF4444"),
     ]:
-      shown_text = [
-          f"₹{value:,.0f}" if value else ""
-          for value in monthly_chart[value_col]
-      ]
       fig_ch_gn.add_trace(
           go.Bar(
-              x=monthly_chart["Category_Label"],
+              x=monthly_chart["Month_Label"],
               y=monthly_chart[value_col],
               name=trace_name,
               marker=dict(color=color, cornerradius=7),
-              text=shown_text,
+              text=[f"₹{value:,.0f}" for value in monthly_chart[value_col]],
               textposition="outside",
               cliponaxis=False,
-              customdata=monthly_chart[["Channel", "Month_Label"]],
-              hovertemplate="<b>%{customdata[0]} · %{customdata[1]}</b><br>"
-              + trace_name
-              + ": ₹%{y:,.2f}<extra></extra>",
+              hovertemplate=f"<b>%{{x}}</b><br>{trace_name}: ₹%{{y:,.2f}}<extra></extra>",
           )
       )
     max_month_value = max(
@@ -3088,11 +3061,11 @@ def render_combined_channels_page():
     )
     _style_fig(
         fig_ch_gn,
-        height=430,
-        margins=dict(l=12, r=12, t=36, b=85),
+        height=395,
+        margins=dict(l=12, r=12, t=36, b=55),
         hovermode="x unified",
     )
-    fig_ch_gn.update_layout(barmode="group", bargap=0.2)
+    fig_ch_gn.update_layout(barmode="group", bargap=0.24)
     fig_ch_gn.update_xaxes(tickangle=-45)
     fig_ch_gn.update_yaxes(
         title_text="Amount (₹)",
@@ -8315,6 +8288,7 @@ elif page_now == "💄 Nykaa Analysis":
   render_nykaa_page()
 elif page_now == "🎪 Exhibition & B2B":
   render_exhibition_b2b_page()
+
 
 
 
