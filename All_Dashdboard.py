@@ -2975,82 +2975,93 @@ def render_combined_channels_page():
 
   with r_col2:
     _html(
-        '<div class="card-box"><div class="card-title">🏪 Channel-Wise Gross'
-        " vs. Net Revenue, Total Expenses & Net Profit</div>"
+        '<div class="card-box"><div class="card-title">Exhibition + B2B Month-wise Gross Sale, Net Sale & Expenses</div>'
+    )
+    month_periods = pd.period_range(start=start_date, end=end_date, freq="M")
+    monthly_chart = pd.DataFrame({"Month_Period": month_periods})
+    monthly_chart["Gross_Sale"] = 0.0
+    monthly_chart["Total_Expenses"] = 0.0
+
+    if (
+        df_exhib_sales is not None
+        and not df_exhib_sales.empty
+        and "Date_dt" in df_exhib_sales.columns
+        and "Total_Amount" in df_exhib_sales.columns
+        and "Sale_Type" in df_exhib_sales.columns
+    ):
+      month_sales = df_exhib_sales[
+          df_exhib_sales["Date_dt"].notna()
+          & (df_exhib_sales["Date_dt"].dt.date >= start_date)
+          & (df_exhib_sales["Date_dt"].dt.date <= end_date)
+          & df_exhib_sales["Sale_Type"].isin(["Exhibition", "B2B"])
+      ].copy()
+      if not month_sales.empty:
+        month_sales["Month_Period"] = month_sales["Date_dt"].dt.to_period("M")
+        sales_by_month = month_sales.groupby("Month_Period")["Total_Amount"].sum()
+        monthly_chart["Gross_Sale"] = monthly_chart["Month_Period"].map(
+            sales_by_month
+        ).fillna(0.0)
+
+    if (
+        df_exhib_exp is not None
+        and not df_exhib_exp.empty
+        and "Date_dt" in df_exhib_exp.columns
+        and "Amount" in df_exhib_exp.columns
+    ):
+      month_expenses = df_exhib_exp[
+          df_exhib_exp["Date_dt"].notna()
+          & (df_exhib_exp["Date_dt"].dt.date >= start_date)
+          & (df_exhib_exp["Date_dt"].dt.date <= end_date)
+      ].copy()
+      if not month_expenses.empty:
+        month_expenses["Month_Period"] = month_expenses["Date_dt"].dt.to_period("M")
+        expenses_by_month = month_expenses.groupby("Month_Period")["Amount"].sum()
+        monthly_chart["Total_Expenses"] = monthly_chart["Month_Period"].map(
+            expenses_by_month
+        ).fillna(0.0)
+
+    monthly_chart["Net_Sale"] = (
+        monthly_chart["Gross_Sale"] - monthly_chart["Total_Expenses"]
+    )
+    monthly_chart["Month_Label"] = monthly_chart["Month_Period"].dt.strftime(
+        "%b %Y"
     )
     fig_ch_gn = go.Figure()
-    offline_net_revenue = float(cur_map["Exhibition"]["net_rev"] + cur_map["B2B"]["net_rev"])
-    offline_net_profit = offline_net_revenue - total_operating_expenses + exhibition_expenses
-    fig_ch_gn.add_trace(
-        go.Bar(
-            x=ch_summary_df["Channel"],
-            y=ch_summary_df["Gross_Revenue_INR"],
-            name="Gross Revenue (₹)",
-            marker=dict(color="#4F46E5", cornerradius=7),
-            text=[
-                f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
-                for v in ch_summary_df["Gross_Revenue_INR"]
-            ],
-            textposition="outside",
-            cliponaxis=False,
-        )
-    )
-    fig_ch_gn.add_trace(
-        go.Bar(
-            x=ch_summary_df["Channel"],
-            y=ch_summary_df["Net_Revenue_INR"],
-            name="Net Revenue (₹)",
-            marker=dict(color="#10B981", cornerradius=7),
-            text=[
-                f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
-                for v in ch_summary_df["Net_Revenue_INR"]
-            ],
-            textposition="outside",
-            cliponaxis=False,
-        )
-    )
-    if offline_channels_selected and expenses_loaded:
+    for value_col, trace_name, color in [
+        ("Gross_Sale", "Gross Sale (₹)", "#4F46E5"),
+        ("Net_Sale", "Net Sale (Gross Sale − Expenses) (₹)", "#10B981"),
+        ("Total_Expenses", "Total Expenses (₹)", "#EF4444"),
+    ]:
       fig_ch_gn.add_trace(
           go.Bar(
-              x=["Exhibition + B2B Total"],
-              y=[total_operating_expenses],
-              name="Total Expenses (Exhibition + B2B)",
-              marker=dict(color="#EF4444", cornerradius=7),
-              text=[f"INR {total_operating_expenses:,.0f}"],
+              x=monthly_chart["Month_Label"],
+              y=monthly_chart[value_col],
+              name=trace_name,
+              marker=dict(color=color, cornerradius=7),
+              text=[f"₹{value:,.0f}" for value in monthly_chart[value_col]],
               textposition="outside",
               cliponaxis=False,
-              hovertemplate="Total Exhibition + B2B Expenses: INR %{y:,.2f}<extra></extra>",
+              hovertemplate=f"<b>%{{x}}</b><br>{trace_name}: ₹%{{y:,.2f}}<extra></extra>",
           )
       )
-
-    if offline_channels_selected and expenses_loaded:
-      fig_ch_gn.add_trace(
-          go.Bar(
-              x=["Exhibition + B2B Total"],
-              y=[offline_net_profit],
-              name="Net Profit (Exhibition + B2B)",
-              marker=dict(color="#8B5CF6", cornerradius=7),
-              text=[f"INR {offline_net_profit:,.0f}"],
-              textposition="outside",
-              cliponaxis=False,
-              hovertemplate="Offline Net Profit: INR %{y:,.2f}<extra></extra>",
-          )
-      )
-    min_ch_rev = min(offline_net_profit, 0.0) * 1.2 if offline_channels_selected and expenses_loaded else 0.0
-    max_ch_rev = max(
-        float(ch_summary_df["Gross_Revenue_INR"].max()) * 1.28,
-        total_operating_expenses * 1.28,
-        max(offline_net_profit, 0.0) * 1.28 if expenses_loaded else 0.0,
-        100.0
+    max_month_value = max(
+        float(monthly_chart["Gross_Sale"].max()),
+        float(monthly_chart["Net_Sale"].max()),
+        float(monthly_chart["Total_Expenses"].max()),
+        100.0,
     )
+    min_month_value = min(float(monthly_chart["Net_Sale"].min()), 0.0)
     _style_fig(
         fig_ch_gn,
         height=395,
         margins=dict(l=12, r=12, t=36, b=30),
         hovermode="x unified",
     )
-    fig_ch_gn.update_layout(barmode="group", bargap=0.28)
-    fig_ch_gn.update_yaxes(range=[min_ch_rev, max_ch_rev])
+    fig_ch_gn.update_layout(barmode="group", bargap=0.24)
+    fig_ch_gn.update_yaxes(
+        title_text="Amount (₹)",
+        range=[min_month_value * 1.15, max_month_value * 1.28],
+    )
     st.plotly_chart(
         fig_ch_gn, use_container_width=True, key="comb_ch_gn_chart"
     )
