@@ -3021,18 +3021,25 @@ def render_combined_channels_page():
     # Month-wise channel values across the selected date window.
     for month_period in month_periods:
       for channel in channel_order:
-        daily_channel = cur_map[channel].get("daily")
+        channel_summary = cur_map[channel]
         month_gross = 0.0
         month_native_net = 0.0
-        if daily_channel is not None and not daily_channel.empty:
-          month_daily = daily_channel.copy()
-          month_daily["Month_Period"] = pd.to_datetime(
-              month_daily["Date"]
-          ).dt.to_period("M")
-          month_daily = month_daily[month_daily["Month_Period"] == month_period]
-          if not month_daily.empty:
-            month_gross = float(month_daily["Gross_Revenue"].sum())
-            month_native_net = float(month_daily["Net_Revenue"].sum())
+        if len(month_periods) == 1:
+          # Use the exact date-filtered summary for a selected single month.
+          # This keeps chart values aligned with each channel's main logic.
+          month_gross = float(channel_summary["gross_rev"])
+          month_native_net = float(channel_summary["net_rev"])
+        else:
+          daily_channel = channel_summary.get("daily")
+          if daily_channel is not None and not daily_channel.empty:
+            month_daily = daily_channel.copy()
+            month_daily["Month_Period"] = pd.to_datetime(
+                month_daily["Date"]
+            ).dt.to_period("M")
+            month_daily = month_daily[month_daily["Month_Period"] == month_period]
+            if not month_daily.empty:
+              month_gross = float(month_daily["Gross_Revenue"].sum())
+              month_native_net = float(month_daily["Net_Revenue"].sum())
         month_expenses = _chart_expense(channel, month_period)
         month_net = (
             month_gross - month_expenses
