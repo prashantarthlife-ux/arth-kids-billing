@@ -2982,7 +2982,7 @@ def render_combined_channels_page():
       channel_period_label = "Monthly Detail + Selected Range Total"
     _html(
         '<div class="card-box"><div class="card-title">'
-        f'Channel-wise Gross Sale, Net Sale & Expenses — {channel_period_label}'
+        f'Channel-wise Gross Sale & Net Sale — {channel_period_label}'
         '</div>'
     )
 
@@ -3083,7 +3083,6 @@ def render_combined_channels_page():
     for value_col, trace_name, color in [
         ("Gross_Sale", "Gross Sale (₹)", "#4F46E5"),
         ("Net_Sale", "Net Sale (₹)", "#10B981"),
-        ("Total_Expenses", "Total Expenses (₹)", "#EF4444"),
     ]:
       fig_ch_gn.add_trace(
           go.Bar(
@@ -3103,7 +3102,6 @@ def render_combined_channels_page():
     max_channel_value = max(
         float(channel_chart["Gross_Sale"].max()),
         float(channel_chart["Net_Sale"].max()),
-        float(channel_chart["Total_Expenses"].max()),
         100.0,
     )
     min_channel_value = min(float(channel_chart["Net_Sale"].min()), 0.0)
