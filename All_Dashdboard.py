@@ -8314,6 +8314,219 @@ def render_exhibition_b2b_page():
 
   st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
+  # Theme-Matched Executive Revenue-to-Net Breakdown (Light SaaS Palette: Indigo, Sky, Emerald, Rose, Amber)
+  _html(f"""
+    <div class="sec-header-rev">
+        <div class="sec-title">🌊 Revenue-to-Net Executive Breakdown (Combined Net Sale: ₹{total_net_product_sale:,.0f})</div>
+        <div class="sec-sub">Exhibition: Gross (₹{exh_gross:,.0f}) − Discount (₹{exh_disc_tot:,.0f}) − Expenses (₹{exh_exp_tot:,.0f}) = ₹{exh_net:,.0f} &nbsp;|&nbsp; B2B: Gross (₹{b2b_gross_sale:,.0f}) − Discount (₹{b2b_disc_tot:,.0f}) − Returns (₹{b2b_ret_val:,.0f}) = ₹{b2b_net_sale:,.0f}</div>
+    </div>
+    """)
+
+  wf_l, wf_r = st.columns([1.05, 1.35])
+  with wf_l:
+    _html(
+        '<div class="card-box"><div class="card-title">🍩 Gross-to-Net &'
+        " Expense Split (Sunburst)</div>"
+    )
+    comb_gross_all = exh_gross + b2b_gross_sale
+    if comb_gross_all > 0:
+      if not p_exp.empty:
+        exp_cat_s = (
+            p_exp.groupby("Expense_Category")["Amount"]
+            .sum()
+            .sort_values(ascending=False)
+        )
+        stall_rent_val = float(
+            exp_cat_s[exp_cat_s.index.str.upper().str.contains("STALL RENT")].sum()
+        )
+        other_exp_val = max(exh_exp_tot - stall_rent_val, 0.0)
+      else:
+        stall_rent_val = 0.0
+        other_exp_val = exh_exp_tot
+
+      sb_ids = ["Total Gross"]
+      sb_labels = [f"Total Gross<br>₹{comb_gross_all/1e5:.2f}L"]
+      sb_parents = [""]
+      sb_values = [comb_gross_all]
+      sb_colors = ["#EEF2FF"]
+
+      if exh_gross > 0:
+        sb_ids.append("Exhibition")
+        sb_labels.append(f"Exhibition<br>₹{exh_gross/1e5:.2f}L")
+        sb_parents.append("Total Gross")
+        sb_values.append(exh_gross)
+        sb_colors.append("#4F46E5")
+
+        for c_id, c_lbl, c_val, c_col in [
+            ("Exh Net", f"Exh Net Sale<br>₹{max(exh_net,0)/1e5:.2f}L", max(exh_net, 0.0), "#10B981"),
+            ("Stall Rent", f"Stall Rent<br>₹{stall_rent_val/1e5:.2f}L", stall_rent_val, "#EF4444"),
+            ("Other Exp", f"Other Expenses<br>₹{other_exp_val/1e5:.2f}L", other_exp_val, "#F97316"),
+            ("Exh Disc", f"Discount<br>₹{exh_disc_tot/1e5:.2f}L", exh_disc_tot, "#F59E0B"),
+        ]:
+          if c_val > 0:
+            sb_ids.append(c_id)
+            sb_labels.append(c_lbl)
+            sb_parents.append("Exhibition")
+            sb_values.append(c_val)
+            sb_colors.append(c_col)
+
+      if b2b_gross_sale > 0:
+        sb_ids.append("B2B")
+        sb_labels.append(f"B2B Wholesale<br>₹{b2b_gross_sale/1e5:.2f}L")
+        sb_parents.append("Total Gross")
+        sb_values.append(b2b_gross_sale)
+        sb_colors.append("#0EA5E9")
+
+        for c_id, c_lbl, c_val, c_col in [
+            ("B2B Net", f"B2B Net Sale<br>₹{max(b2b_net_sale,0)/1e5:.2f}L", max(b2b_net_sale, 0.0), "#059669"),
+            ("B2B Ret", f"B2B Returns<br>₹{b2b_ret_val/1e5:.2f}L", b2b_ret_val, "#EC4899"),
+            ("B2B Disc", f"B2B Discount<br>₹{b2b_disc_tot/1e5:.2f}L", b2b_disc_tot, "#F59E0B"),
+        ]:
+          if c_val > 0:
+            sb_ids.append(c_id)
+            sb_labels.append(c_lbl)
+            sb_parents.append("B2B")
+            sb_values.append(c_val)
+            sb_colors.append(c_col)
+
+      fig_sb = go.Figure(
+          go.Sunburst(
+              ids=sb_ids,
+              labels=sb_labels,
+              parents=sb_parents,
+              values=sb_values,
+              branchvalues="total",
+              marker=dict(colors=sb_colors, line=dict(color="#FFFFFF", width=2)),
+              textinfo="label+percent parent",
+              insidetextorientation="radial",
+              hovertemplate="<b>%{label}</b><br>Amount: ₹%{value:,.2f}<br>Share: %{percentRoot:.1%}<extra></extra>",
+          )
+      )
+      fig_sb.update_layout(
+          height=385,
+          margin=dict(l=8, r=8, t=12, b=12),
+          paper_bgcolor="rgba(0,0,0,0)",
+          font=dict(family="Plus Jakarta Sans, sans-serif", size=11.5, color="#0F172A"),
+      )
+      st.plotly_chart(fig_sb, use_container_width=True, key="theme_sunburst_hub")
+    else:
+      st.info("No revenue data available for selected filters.")
+    _html("</div>")
+
+  with wf_r:
+    _html(
+        '<div class="card-box"><div class="card-title">📊 100% Revenue'
+        " Retention vs. Expense & Return Split (₹ & %)</div>"
+    )
+    if comb_gross_all > 0:
+      if not p_exp.empty:
+        exp_cat_s2 = p_exp.groupby("Expense_Category")["Amount"].sum()
+        sr_val = float(
+            exp_cat_s2[exp_cat_s2.index.str.upper().str.contains("STALL RENT")].sum()
+        )
+        oth_e_val = max(exh_exp_tot - sr_val, 0.0)
+      else:
+        sr_val = 0.0
+        oth_e_val = exh_exp_tot
+
+      bar_rows = [
+          (
+              f"Exhibition<br>(Gross ₹{exh_gross/1e5:.2f}L)",
+              exh_gross,
+              max(exh_net, 0.0),
+              sr_val,
+              oth_e_val,
+              exh_disc_tot,
+              0.0,
+          ),
+          (
+              f"B2B Wholesale<br>(Gross ₹{b2b_gross_sale/1e5:.2f}L)",
+              b2b_gross_sale,
+              max(b2b_net_sale, 0.0),
+              0.0,
+              0.0,
+              b2b_disc_tot,
+              b2b_ret_val,
+          ),
+          (
+              f"Combined Total<br>(Gross ₹{comb_gross_all/1e5:.2f}L)",
+              comb_gross_all,
+              max(total_net_product_sale, 0.0),
+              sr_val,
+              oth_e_val,
+              exh_disc_tot + b2b_disc_tot,
+              b2b_ret_val,
+          ),
+      ]
+
+      y_lbls = [r[0] for r in bar_rows][::-1]
+      g_bases = [max(r[1], 1e-6) for r in bar_rows][::-1]
+      net_p = [r[2] / b * 100.0 for r, b in zip(bar_rows[::-1], g_bases)]
+      sr_p = [r[3] / b * 100.0 for r, b in zip(bar_rows[::-1], g_bases)]
+      oth_p = [r[4] / b * 100.0 for r, b in zip(bar_rows[::-1], g_bases)]
+      disc_p = [r[5] / b * 100.0 for r, b in zip(bar_rows[::-1], g_bases)]
+      ret_p = [r[6] / b * 100.0 for r, b in zip(bar_rows[::-1], g_bases)]
+
+      net_v = [r[2] for r in bar_rows][::-1]
+      sr_v = [r[3] for r in bar_rows][::-1]
+      oth_v = [r[4] for r in bar_rows][::-1]
+      disc_v = [r[5] for r in bar_rows][::-1]
+      ret_v = [r[6] for r in bar_rows][::-1]
+
+      fig_split = go.Figure()
+      for seg_name, p_list, v_list, seg_col in [
+          ("Net Retained Sale", net_p, net_v, "#10B981"),
+          ("Stall Rent", sr_p, sr_v, "#EF4444"),
+          ("Other Expenses", oth_p, oth_v, "#F97316"),
+          ("Discount", disc_p, disc_v, "#F59E0B"),
+          ("B2B Returns", ret_p, ret_v, "#EC4899"),
+      ]:
+        fig_split.add_trace(
+            go.Bar(
+                y=y_lbls,
+                x=p_list,
+                name=seg_name,
+                orientation="h",
+                marker=dict(color=seg_col, line=dict(color="#FFFFFF", width=1.5)),
+                customdata=v_list,
+                text=[
+                    f"{p:.1f}% (₹{v/1e5:.2f}L)"
+                    if p >= 14.0
+                    else (f"{p:.1f}%" if p >= 6.5 else "")
+                    for p, v in zip(p_list, v_list)
+                ],
+                textposition="inside",
+                insidetextanchor="middle",
+                textfont=dict(color="#FFFFFF", size=11, family="Plus Jakarta Sans"),
+                hovertemplate=f"<b>{seg_name}</b><br>Share: %{{x:.1f}}%<br>Amount: ₹%{{customdata:,.2f}}<extra></extra>",
+            )
+        )
+
+      _style_fig(
+          fig_split,
+          height=385,
+          margins=dict(l=10, r=14, t=42, b=24),
+          hovermode="y unified",
+      )
+      fig_split.update_layout(
+          barmode="stack",
+          bargap=0.36,
+          legend=dict(
+              orientation="h",
+              yanchor="bottom",
+              y=1.02,
+              xanchor="center",
+              x=0.5,
+              font=dict(size=11, color="#1E293B"),
+          ),
+      )
+      fig_split.update_xaxes(range=[0, 100], ticksuffix="%", showgrid=True, gridcolor="#EEF2F6")
+      fig_split.update_yaxes(showgrid=False, tickfont=dict(size=11.5, color="#0F172A"))
+      st.plotly_chart(fig_split, use_container_width=True, key="theme_split_bar_hub")
+    else:
+      st.info("No revenue allocation data for selected filters.")
+    _html("</div>")
+
   # Section 1: Exhibition Sales & Expenses
   _html(f"""
     <div class="sec-header-rev">
