@@ -2244,8 +2244,13 @@ def _compute_exhibition_b2b_window_summary(
   if df_sales is None or df_sales.empty or "Date_dt" not in df_sales.columns:
     return empty_res
 
+  st_series = (
+      df_sales["Sale_Type"].fillna("").astype(str).str.strip()
+      if "Sale_Type" in df_sales.columns
+      else pd.Series([""] * len(df_sales), index=df_sales.index)
+  )
   sub = df_sales[
-      (df_sales["Sale_Type"] == sale_type)
+      (st_series.str.lower() == str(sale_type).strip().lower())
       & df_sales["Date_dt"].notna()
       & (df_sales["Date_dt"].dt.date >= start_date)
       & (df_sales["Date_dt"].dt.date <= end_date)
@@ -2253,7 +2258,7 @@ def _compute_exhibition_b2b_window_summary(
 
   ret_sub = pd.DataFrame()
   if (
-      sale_type == "B2B"
+      str(sale_type).strip().lower() == "b2b"
       and df_b2b_ret is not None
       and not df_b2b_ret.empty
       and "Date_dt" in df_b2b_ret.columns
@@ -2269,25 +2274,33 @@ def _compute_exhibition_b2b_window_summary(
 
   if not sub.empty:
     sub["_d"] = sub["Date_dt"].dt.date
-    uid_s = (
-        sub["Unique_ID"].astype(str).str.strip()
-        if "Unique_ID" in sub.columns
-        else pd.Series([""] * len(sub), index=sub.index)
+    v_col = _find_col(
+        sub, ["Bill_Or_Voucher_No", "Voucher_No", "Bill_No", "Invoice_No"]
     )
-    bill_s = sub["Bill_Or_Voucher_No"].astype(str).str.strip()
-    sub["_bill_key"] = np.where(
-        bill_s != "", uid_s + "|" + bill_s, sub.index.astype(str)
-    )
+    if v_col:
+      raw_v = sub[v_col].fillna("").astype(str).str.strip()
+      sub["_bill_key"] = np.where(
+          raw_v.ne("") & (~raw_v.str.lower().isin(["nan", "none"])),
+          raw_v,
+          sub.index.astype(str),
+      )
+    else:
+      sub["_bill_key"] = sub.index.astype(str)
 
-    gross_rev = float(sub["Total_Amount"].sum())
-    net_rev = float(sub["Net_Revenue"].sum())
+    gross_col = _find_col(sub, ["Total_Amount", "Taxable_Value", "Net_Revenue"])
+    net_col = _find_col(sub, ["Net_Revenue", "Taxable_Value", "Total_Amount"])
+    sub["_g_amt"] = _to_num(sub[gross_col]) if gross_col else 0.0
+    sub["_n_amt"] = _to_num(sub[net_col]) if net_col else 0.0
+
+    gross_rev = float(sub["_g_amt"].sum())
+    net_rev = float(sub["_n_amt"].sum())
     ord_cnt = int(sub["_bill_key"].nunique())
 
     daily = (
         sub.groupby("_d")
         .agg(
-            Gross_Revenue=("Total_Amount", "sum"),
-            Net_Revenue=("Net_Revenue", "sum"),
+            Gross_Revenue=("_g_amt", "sum"),
+            Net_Revenue=("_n_amt", "sum"),
             Orders_Created=("_bill_key", "nunique"),
         )
         .reset_index()
@@ -2313,15 +2326,22 @@ def _compute_exhibition_b2b_window_summary(
   ret_amt = 0.0
   ret_cnt = 0
   if not ret_sub.empty:
-    ret_amt = float(ret_sub["Return_Taxable"].sum())
-    ret_cnt = int(ret_sub["Voucher_No"].nunique())
+    r_val_col = _find_col(ret_sub, ["Return_Taxable", "Taxable_Value", "Ret_Val_Abs"])
+    r_vouch_col = _find_col(ret_sub, ["Voucher_No", "Voucher"])
+    r_vals = _to_num(ret_sub[r_val_col]).abs() if r_val_col else pd.Series(0.0, index=ret_sub.index)
+    ret_amt = float(r_vals.sum())
+    ret_cnt = (
+        int(ret_sub[r_vouch_col].fillna("").astype(str).str.strip().nunique())
+        if r_vouch_col
+        else int(len(ret_sub))
+    )
     net_rev = max(net_rev - ret_amt, 0.0)
     r_daily = (
-        ret_sub.assign(_d=ret_sub["Date_dt"].dt.date)
+        ret_sub.assign(_d=ret_sub["Date_dt"].dt.date, _r_val=r_vals)
         .groupby("_d")
         .agg(
-            _ret_amt=("Return_Taxable", "sum"),
-            _ret_cnt=("Voucher_No", "nunique"),
+            _ret_amt=("_r_val", "sum"),
+            _ret_cnt=(r_vouch_col, "nunique") if r_vouch_col else ("_r_val", "count"),
         )
         .reset_index()
         .rename(columns={"_d": "Date"})
