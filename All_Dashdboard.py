@@ -5,6 +5,8 @@ import io
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import urllib.request
 import uuid
@@ -13,6 +15,26 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
+
+# ==============================================================================
+# AUTO-RUN STREAMLIT WHEN LAUNCHED DIRECTLY VIA `python` / `py`
+# ==============================================================================
+try:
+  from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+  if get_script_run_ctx() is None:
+    cmd = [
+        sys.executable,
+        "-m",
+        "streamlit",
+        "run",
+        os.path.abspath(__file__),
+    ]
+    raise SystemExit(subprocess.call(cmd))
+except SystemExit:
+  raise
+except Exception:
+  pass
 
 # ==============================================================================
 # 1. PAGE CONFIG & EXECUTIVE STYLING
@@ -29,6 +51,39 @@ def _html(raw_html: str):
   """Flatten HTML lines so Markdown never treats indented tags as code blocks."""
   lines = [ln.strip() for ln in raw_html.strip().splitlines() if ln.strip()]
   st.markdown("".join(lines), unsafe_allow_html=True)
+
+
+def _to_safe_date(val, fallback: datetime.date) -> datetime.date:
+  """Safely convert any date/timestamp/string value to datetime.date without NaT."""
+  if val is None:
+    return fallback
+  if isinstance(val, datetime.datetime):
+    return fallback if pd.isna(val) else val.date()
+  if isinstance(val, datetime.date):
+    return val
+  ts = pd.to_datetime(val, errors="coerce")
+  if pd.isna(ts):
+    return fallback
+  return ts.date()
+
+
+def _fmt_date(val, fmt: str = "%d %b %Y") -> str:
+  """Safely format a date/timestamp/NaT value for display."""
+  if val is None:
+    return "N/A"
+  try:
+    if pd.isna(val):
+      return "N/A"
+  except Exception:
+    pass
+  if isinstance(val, datetime.datetime):
+    return val.strftime(fmt)
+  if isinstance(val, datetime.date):
+    return val.strftime(fmt)
+  ts = pd.to_datetime(val, errors="coerce")
+  if pd.isna(ts):
+    return "N/A"
+  return ts.date().strftime(fmt)
 
 
 def _style_fig(
@@ -972,8 +1027,8 @@ def _sync_refresh_dates(
 def _month_bounds(ym_str: str, min_d: datetime.date, max_d: datetime.date):
   """Return clamped (start_date, end_date) for a YYYY-MM month string."""
   p = pd.Period(ym_str, freq="M")
-  m_start = max(p.start_time.date(), min_d)
-  m_end = min(p.end_time.date(), max_d)
+  m_start = max(_to_safe_date(p.start_time, min_d), min_d)
+  m_end = min(_to_safe_date(p.end_time, max_d), max_d)
   if m_start > m_end:
     m_start = m_end
   return m_start, m_end
@@ -1043,6 +1098,10 @@ NYKAA_ALT_NAMES = [
     "OrderExport (16).xls",
 ]
 EXHIB_B2B_DEFAULT_NAME = "Combined_Exhibition_and_B2B_Analysis.xlsx"
+EXHIB_B2B_ALT_NAMES = [
+    "Combined_Exhibition_and_B2B_Analysis.xlsx",
+    "Combined_Exhibition_and_B2B_Analysis_2.xlsx",
+]
 
 INDIA_STATE_MAP = {
     "MH": "Maharashtra", "TS": "Telangana", "KA": "Karnataka", "GJ": "Gujarat",
@@ -1058,6 +1117,7 @@ INDIA_STATE_MAP = {
 
 MYNTRA_ID_COLS = ["sale_order_code", "order_number", "packed_id", "item_id", "return_id", "Sale_Order_Code", "order_id", "shipment_id"]
 MYNTRA_DUP_COLS = ["sale_order_code", "invoice_number", "product_sku_code"]
+
 
 def _read_excel_or_html_table(file_src, preferred_sheet=None):
   """Read real Excel workbooks or HTML-exported .xls files."""
@@ -1202,7 +1262,6 @@ def _get_final_status_from_two_cols(order_item_status, return_type):
     return ois.title() if ois and ois != "nan" else "Unknown"
 
 
-
 @st.cache_data(show_spinner=False)
 def load_myntra_data(source):
     """Load Order_Flow sheet + audit sheets (Dispatch, RTO) and compute 2-column status & reconciliation."""
@@ -1230,7 +1289,6 @@ def load_myntra_data(source):
             df = df.drop_duplicates(subset=MYNTRA_DUP_COLS, keep="last").copy()
         df = df.reset_index(drop=True)
 
-        # Cohort attribution always uses order_date (order creation month in IST)
         ord_dt_col = _find_col(df, ["order_date", "Order Date", "order_created_date"])
         if ord_dt_col:
             parsed_dates = pd.to_datetime(df[ord_dt_col], errors="coerce", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
@@ -1370,6 +1428,7 @@ def load_myntra_data(source):
     }
     return df, audit_info
 
+
 @st.cache_data(show_spinner=False)
 def load_nykaa_data(file_src):
   """Load and normalize Nykaa export data."""
@@ -1476,85 +1535,201 @@ def load_nykaa_data(file_src):
 
 
 @st.cache_data(show_spinner=False)
-def load_exhibition_b2b_data(file_src):
-  """Load and clean Combined_Sales_SKU_Wise and Expenses_Data sheets."""
+def load_exhibition_b2b_data(file_src, file_mtime: float = 0.0):
+  """Load Exhibition Sales, B2B Sales, B2B Returns, Audit & Operating Expenses (supports multi-sheet & legacy workbooks)."""
+  empty_tuple = (
+      pd.DataFrame(),
+      pd.DataFrame(),
+      pd.DataFrame(),
+      pd.DataFrame(),
+      pd.DataFrame(),
+  )
   if file_src is None:
-    return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    return empty_tuple
 
   if hasattr(file_src, "seek"):
     file_src.seek(0)
   xls = pd.ExcelFile(file_src)
+  sheets = set(xls.sheet_names)
 
-  sales_sh = (
-      "Combined_Sales_SKU_Wise"
-      if "Combined_Sales_SKU_Wise" in xls.sheet_names
-      else xls.sheet_names[0]
-  )
-  exp_sh = (
-      "Expenses_Data"
-      if "Expenses_Data" in xls.sheet_names
-      else (xls.sheet_names[1] if len(xls.sheet_names) > 1 else None)
-  )
+  # 1. Exhibition Sales
+  if "Exhibition_Sales_SKU_Wise" in sheets:
+    exh = pd.read_excel(xls, sheet_name="Exhibition_Sales_SKU_Wise").copy()
+    exh["Date_dt"] = pd.to_datetime(exh.get("Date"), errors="coerce")
+    for c in ["Quantity", "Rate", "Total_Amount", "Discount", "Net_Revenue"]:
+      exh[c] = _to_num(exh[c]) if c in exh.columns else 0.0
+    for col_txt, d_val in [
+        ("Channel_Name", "Unknown"),
+        ("City", "Unknown"),
+        ("Buyer_Seller_Name", "Retail Customer"),
+        ("SKU_Clean", "UNKNOWN"),
+        ("Payment_Method", "Unspecified"),
+        ("Bill_No", ""),
+        ("Unique_ID", ""),
+    ]:
+      exh[col_txt] = (
+          exh[col_txt].fillna(d_val).astype(str).str.strip().replace("", d_val)
+          if col_txt in exh.columns
+          else d_val
+      )
+    bad_pm = exh["Payment_Method"].str.lower().str.contains(
+        "skip|cancel|page missing|page blank|not received", na=False
+    )
+    exh = exh[
+        (~bad_pm) & ((exh["Net_Revenue"] > 0) | (exh["Total_Amount"] > 0))
+    ].copy()
+    exh["Sale_Type"] = "Exhibition"
+    exh["Bill_Or_Voucher_No"] = exh["Bill_No"]
+    exh["Year_Month"] = exh["Date_dt"].dt.to_period("M").astype(str)
+  elif "Combined_Sales_SKU_Wise" in sheets:
+    comb_s = pd.read_excel(xls, sheet_name="Combined_Sales_SKU_Wise").copy()
+    comb_s["Date_dt"] = pd.to_datetime(comb_s.get("Date"), errors="coerce")
+    for c in ["Quantity", "Rate", "Total_Amount", "Discount", "Net_Revenue"]:
+      comb_s[c] = _to_num(comb_s[c]) if c in comb_s.columns else 0.0
+    comb_s["Year_Month"] = comb_s["Date_dt"].dt.to_period("M").astype(str)
+    exh = comb_s[comb_s.get("Sale_Type", "") == "Exhibition"].copy()
+  else:
+    exh = pd.DataFrame()
 
-  sales = pd.read_excel(xls, sheet_name=sales_sh).copy()
-  sales["Date_dt"] = pd.to_datetime(sales.get("Date"), errors="coerce")
-  for c in ["Quantity", "Rate", "Total_Amount", "Discount", "Net_Revenue"]:
-    if c in sales.columns:
-      sales[c] = _to_num(sales[c])
-    else:
-      sales[c] = 0.0
-
-  for col_txt, default_val in [
-      ("Sale_Type", "Unknown"),
-      ("Channel_Name", "Unknown"),
-      ("City", "Unknown"),
-      ("Buyer_Seller_Name", "Unknown"),
-      ("SKU_Clean", "UNKNOWN"),
-      ("Payment_Method", "Unspecified"),
-      ("Bill_Or_Voucher_No", ""),
-  ]:
-    if col_txt in sales.columns:
-      sales[col_txt] = (
-          sales[col_txt]
-          .fillna(default_val)
+  # 2. B2B Sales
+  if "B2B_Sales_SKU_Wise" in sheets:
+    b2b_s = pd.read_excel(xls, sheet_name="B2B_Sales_SKU_Wise").copy()
+    b2b_s["Date_dt"] = pd.to_datetime(b2b_s.get("Date"), errors="coerce")
+    for c in [
+        "Quantity",
+        "Rate",
+        "Taxable_Value",
+        "SGST_2.5%",
+        "CGST_2.5%",
+        "IGST_5%",
+        "Voucher_Discount_Allowed",
+        "Voucher_Gross_Total",
+    ]:
+      b2b_s[c] = _to_num(b2b_s[c]) if c in b2b_s.columns else 0.0
+    for col_txt, d_val in [
+        ("Party_Name", "Unknown"),
+        ("Voucher_No", ""),
+        ("SKU_Clean", "UNKNOWN"),
+        ("GSTIN_UIN", ""),
+    ]:
+      b2b_s[col_txt] = (
+          b2b_s[col_txt]
+          .fillna(d_val)
           .astype(str)
           .str.strip()
-          .replace("", default_val)
+          .replace("", d_val)
+          if col_txt in b2b_s.columns
+          else d_val
       )
-    else:
-      sales[col_txt] = default_val
+    b2b_s["Sale_Type"] = "B2B"
+    b2b_s["Channel_Name"] = "B2B Wholesale"
+    b2b_s["City"] = "B2B Wholesale"
+    b2b_s["Buyer_Seller_Name"] = b2b_s["Party_Name"]
+    b2b_s["Bill_Or_Voucher_No"] = b2b_s["Voucher_No"]
+    b2b_s["Total_Amount"] = b2b_s["Taxable_Value"]
+    b2b_s["Discount"] = 0.0
+    b2b_s["Net_Revenue"] = b2b_s["Taxable_Value"]
+    b2b_s["Payment_Method"] = "B2B Credit / Invoice"
+    b2b_s["Year_Month"] = b2b_s["Date_dt"].dt.to_period("M").astype(str)
+  elif "Combined_Sales_SKU_Wise" in sheets:
+    comb_s = pd.read_excel(xls, sheet_name="Combined_Sales_SKU_Wise").copy()
+    comb_s["Date_dt"] = pd.to_datetime(comb_s.get("Date"), errors="coerce")
+    b2b_s = comb_s[comb_s.get("Sale_Type", "") == "B2B"].copy()
+    if not b2b_s.empty:
+      b2b_s["Party_Name"] = b2b_s.get("Buyer_Seller_Name", "Unknown")
+      b2b_s["Voucher_No"] = b2b_s.get("Bill_Or_Voucher_No", "")
+      b2b_s["Taxable_Value"] = _to_num(b2b_s.get("Net_Revenue", 0))
+      b2b_s["Quantity"] = _to_num(b2b_s.get("Quantity", 0))
+      b2b_s["Year_Month"] = b2b_s["Date_dt"].dt.to_period("M").astype(str)
+  else:
+    b2b_s = pd.DataFrame()
 
-  bad_pm = sales["Payment_Method"].str.lower().str.contains(
-      "skip|cancel|page missing", na=False
-  )
-  sales = sales[
-      (~bad_pm) & ((sales["Net_Revenue"] > 0) | (sales["Total_Amount"] > 0))
-  ].copy()
-  sales["Year_Month"] = sales["Date_dt"].dt.to_period("M").astype(str)
+  # 3. B2B Returns (Deduplicate repeated rows in sheet)
+  if "B2B_Returns_SKU_Wise" in sheets:
+    b2b_r = pd.read_excel(xls, sheet_name="B2B_Returns_SKU_Wise").copy()
+    for c in [
+        "Quantity",
+        "Rate",
+        "Taxable_Value",
+        "SGST_2.5%",
+        "CGST_2.5%",
+        "IGST_5%",
+        "Voucher_Gross_Total",
+    ]:
+      b2b_r[c] = _to_num(b2b_r[c]) if c in b2b_r.columns else 0.0
+    for col_txt, d_val in [
+        ("Party_Name", "Unknown"),
+        ("Voucher_No", ""),
+        ("Ref_Invoice_No", ""),
+        ("SKU_Clean", "UNKNOWN"),
+        ("SKU", "UNKNOWN"),
+    ]:
+      b2b_r[col_txt] = (
+          b2b_r[col_txt]
+          .fillna(d_val)
+          .astype(str)
+          .str.strip()
+          .replace("", d_val)
+          if col_txt in b2b_r.columns
+          else d_val
+      )
+    b2b_r = b2b_r.drop_duplicates(
+        subset=["Voucher_No", "SKU", "Quantity", "Rate", "Taxable_Value"],
+        keep="first",
+    ).copy()
+    b2b_r["Date_dt"] = pd.to_datetime(b2b_r.get("Date"), errors="coerce")
+    b2b_r["Return_Qty"] = b2b_r["Quantity"].abs()
+    b2b_r["Return_Taxable"] = b2b_r["Taxable_Value"].abs()
+    b2b_r["Return_Tax"] = (
+        b2b_r["SGST_2.5%"].abs()
+        + b2b_r["CGST_2.5%"].abs()
+        + b2b_r["IGST_5%"].abs()
+    )
+    b2b_r["Year_Month"] = b2b_r["Date_dt"].dt.to_period("M").astype(str)
+  else:
+    b2b_r = pd.DataFrame()
 
-  if exp_sh:
-    exp_raw = pd.read_excel(xls, sheet_name=exp_sh).copy()
+  # 4. B2B Return Audit (Deduplicated)
+  if "B2B_Return_Audit" in sheets:
+    b2b_aud = pd.read_excel(xls, sheet_name="B2B_Return_Audit").copy()
+    b2b_aud["Ret_Qty_Abs"] = _to_num(b2b_aud.get("Ret_Qty_Abs", 0))
+    b2b_aud["Ret_Val_Abs"] = _to_num(b2b_aud.get("Ret_Val_Abs", 0))
+    b2b_aud = b2b_aud.drop_duplicates(
+        subset=["Voucher_No", "SKU", "Ret_Qty_Abs", "Ret_Val_Abs"],
+        keep="first",
+    ).copy()
+    b2b_aud["Date_dt"] = pd.to_datetime(b2b_aud.get("Date"), errors="coerce")
+    b2b_aud["Year_Month"] = b2b_aud["Date_dt"].dt.to_period("M").astype(str)
+  else:
+    b2b_aud = pd.DataFrame()
+
+  # 5. Expenses Data (Exclude summary lines & B2B Return credit note entries)
+  if "Expenses_Data" in sheets:
+    exp_raw = pd.read_excel(xls, sheet_name="Expenses_Data").copy()
+    if (
+        "Exhibition_Name" in exp_raw.columns
+        and "Channel_Name" not in exp_raw.columns
+    ):
+      exp_raw = exp_raw.rename(columns={"Exhibition_Name": "Channel_Name"})
     if "`" in exp_raw.columns and "Channel_Name" not in exp_raw.columns:
       exp_raw = exp_raw.rename(columns={"`": "Channel_Name"})
     exp_raw["Date_dt"] = pd.to_datetime(exp_raw.get("Date"), errors="coerce")
     exp_raw["Amount"] = _to_num(exp_raw.get("Amount", 0))
-    for col_txt, default_val in [
+    for col_txt, d_val in [
         ("Channel_Name", "Unknown"),
         ("City", "Unknown"),
         ("Expense_Category", "Other"),
         ("Payment_Mode", "Unspecified"),
     ]:
-      if col_txt in exp_raw.columns:
-        exp_raw[col_txt] = (
-            exp_raw[col_txt]
-            .fillna(default_val)
-            .astype(str)
-            .str.strip()
-            .replace("", default_val)
-        )
-      else:
-        exp_raw[col_txt] = default_val
-
+      exp_raw[col_txt] = (
+          exp_raw[col_txt]
+          .fillna(d_val)
+          .astype(str)
+          .str.strip()
+          .replace("", d_val)
+          if col_txt in exp_raw.columns
+          else d_val
+      )
     exp_raw["Year_Month"] = exp_raw["Date_dt"].dt.to_period("M").astype(str)
 
     summary_tokens = {
@@ -1566,13 +1741,16 @@ def load_exhibition_b2b_data(file_src):
         "CASH DEPOSIT",
     }
     cat_upper = exp_raw["Expense_Category"].str.upper().str.strip()
-    exp_op = exp_raw[~cat_upper.isin(summary_tokens)].copy()
-    exp_summary = exp_raw[cat_upper.isin(summary_tokens)].copy()
+    is_b2b_ret_entry = exp_raw["Channel_Name"].str.lower().str.contains(
+        "b2b", na=False
+    ) | cat_upper.str.startswith("B2B RETURN", na=False)
+    exp_op = exp_raw[
+        (~cat_upper.isin(summary_tokens)) & (~is_b2b_ret_entry)
+    ].copy()
   else:
     exp_op = pd.DataFrame()
-    exp_summary = pd.DataFrame()
 
-  return sales, exp_op, exp_summary
+  return exh, b2b_s, b2b_r, b2b_aud, exp_op
 
 
 # ==============================================================================
@@ -2036,8 +2214,9 @@ def _compute_exhibition_b2b_window_summary(
     sale_type: str,
     start_date: datetime.date,
     end_date: datetime.date,
+    df_b2b_ret: pd.DataFrame = None,
 ):
-  """Compute Exhibition or B2B totals & daily series for the All Channels Combined hub."""
+  """Compute Exhibition or B2B totals & daily series (deducting B2B returns when provided)."""
   empty_daily = pd.DataFrame(
       columns=[
           "Date",
@@ -2067,40 +2246,108 @@ def _compute_exhibition_b2b_window_summary(
 
   sub = df_sales[
       (df_sales["Sale_Type"] == sale_type)
+      & df_sales["Date_dt"].notna()
       & (df_sales["Date_dt"].dt.date >= start_date)
       & (df_sales["Date_dt"].dt.date <= end_date)
   ].copy()
-  if sub.empty:
+
+  ret_sub = pd.DataFrame()
+  if (
+      sale_type == "B2B"
+      and df_b2b_ret is not None
+      and not df_b2b_ret.empty
+      and "Date_dt" in df_b2b_ret.columns
+  ):
+    ret_sub = df_b2b_ret[
+        df_b2b_ret["Date_dt"].notna()
+        & (df_b2b_ret["Date_dt"].dt.date >= start_date)
+        & (df_b2b_ret["Date_dt"].dt.date <= end_date)
+    ].copy()
+
+  if sub.empty and ret_sub.empty:
     return empty_res
 
-  sub["_d"] = sub["Date_dt"].dt.date
-  uid_s = (
-      sub["Unique_ID"].astype(str).str.strip()
-      if "Unique_ID" in sub.columns
-      else pd.Series([""] * len(sub), index=sub.index)
-  )
-  bill_s = sub["Bill_Or_Voucher_No"].astype(str).str.strip()
-  sub["_bill_key"] = np.where(
-      bill_s != "", uid_s + "|" + bill_s, sub.index.astype(str)
-  )
+  if not sub.empty:
+    sub["_d"] = sub["Date_dt"].dt.date
+    uid_s = (
+        sub["Unique_ID"].astype(str).str.strip()
+        if "Unique_ID" in sub.columns
+        else pd.Series([""] * len(sub), index=sub.index)
+    )
+    bill_s = sub["Bill_Or_Voucher_No"].astype(str).str.strip()
+    sub["_bill_key"] = np.where(
+        bill_s != "", uid_s + "|" + bill_s, sub.index.astype(str)
+    )
 
-  gross_rev = float(sub["Total_Amount"].sum())
-  net_rev = float(sub["Net_Revenue"].sum())
-  ord_cnt = int(sub["_bill_key"].nunique())
+    gross_rev = float(sub["Total_Amount"].sum())
+    net_rev = float(sub["Net_Revenue"].sum())
+    ord_cnt = int(sub["_bill_key"].nunique())
 
-  daily = (
-      sub.groupby("_d")
-      .agg(
-          Gross_Revenue=("Total_Amount", "sum"),
-          Net_Revenue=("Net_Revenue", "sum"),
-          Orders_Created=("_bill_key", "nunique"),
+    daily = (
+        sub.groupby("_d")
+        .agg(
+            Gross_Revenue=("Total_Amount", "sum"),
+            Net_Revenue=("Net_Revenue", "sum"),
+            Orders_Created=("_bill_key", "nunique"),
+        )
+        .reset_index()
+        .rename(columns={"_d": "Date"})
+    )
+    daily["Orders_Dispatched"] = daily["Orders_Created"].astype(int)
+    daily["Delivered_Orders"] = daily["Orders_Created"].astype(int)
+    daily["Return_RTO_Orders"] = 0
+  else:
+    gross_rev, net_rev, ord_cnt = 0.0, 0.0, 0
+    daily = pd.DataFrame(
+        columns=[
+            "Date",
+            "Gross_Revenue",
+            "Net_Revenue",
+            "Orders_Created",
+            "Orders_Dispatched",
+            "Delivered_Orders",
+            "Return_RTO_Orders",
+        ]
+    )
+
+  ret_amt = 0.0
+  ret_cnt = 0
+  if not ret_sub.empty:
+    ret_amt = float(ret_sub["Return_Taxable"].sum())
+    ret_cnt = int(ret_sub["Voucher_No"].nunique())
+    net_rev = max(net_rev - ret_amt, 0.0)
+    r_daily = (
+        ret_sub.assign(_d=ret_sub["Date_dt"].dt.date)
+        .groupby("_d")
+        .agg(
+            _ret_amt=("Return_Taxable", "sum"),
+            _ret_cnt=("Voucher_No", "nunique"),
+        )
+        .reset_index()
+        .rename(columns={"_d": "Date"})
+    )
+    if daily.empty:
+      daily = pd.DataFrame({
+          "Date": r_daily["Date"],
+          "Gross_Revenue": 0.0,
+          "Net_Revenue": 0.0,
+          "Orders_Created": 0,
+          "Orders_Dispatched": 0,
+          "Delivered_Orders": 0,
+          "Return_RTO_Orders": r_daily["_ret_cnt"].astype(int),
+      })
+    else:
+      daily = daily.merge(r_daily, on="Date", how="outer").fillna(0.0)
+      daily["Net_Revenue"] = np.maximum(
+          daily["Net_Revenue"] - daily["_ret_amt"], 0.0
       )
-      .reset_index()
-      .rename(columns={"_d": "Date"})
-  )
-  daily["Orders_Dispatched"] = daily["Orders_Created"].astype(int)
-  daily["Delivered_Orders"] = daily["Orders_Created"].astype(int)
-  daily["Return_RTO_Orders"] = 0
+      daily["Return_RTO_Orders"] = (
+          daily["Return_RTO_Orders"] + daily["_ret_cnt"]
+      ).astype(int)
+      for ci in ["Orders_Created", "Orders_Dispatched", "Delivered_Orders"]:
+        daily[ci] = daily[ci].astype(int)
+      daily = daily.drop(columns=["_ret_amt", "_ret_cnt"])
+
   daily["Channel"] = sale_type
   daily = daily[[
       "Date",
@@ -2117,11 +2364,11 @@ def _compute_exhibition_b2b_window_summary(
       "channel": sale_type,
       "gross_rev": gross_rev,
       "net_rev": net_rev,
-      "return_amt": 0.0,
+      "return_amt": ret_amt,
       "orders_created": ord_cnt,
       "orders_dispatched": ord_cnt,
       "delivered_orders": ord_cnt,
-      "rto_return_orders": 0,
+      "rto_return_orders": ret_cnt,
       "exchange_orders": 0,
       "daily": daily,
   }
@@ -2377,9 +2624,15 @@ with st.sidebar:
   )
   st.session_state["active_page"] = sb_page
 
-  if st.button("🚪 Logout", use_container_width=True):
-    st.session_state["authenticated"] = False
-    st.rerun()
+  col_sb1, col_sb2 = st.columns(2)
+  with col_sb1:
+    if st.button("🔄 Refresh", use_container_width=True):
+      st.cache_data.clear()
+      st.rerun()
+  with col_sb2:
+    if st.button("🚪 Logout", use_container_width=True):
+      st.session_state["authenticated"] = False
+      st.rerun()
 
   st.divider()
   st.markdown("#### 📂 Manual Override (Optional)")
@@ -2422,11 +2675,20 @@ nykaa_src, nykaa_status = _resolve_source(
     uploaded_obj=sb_up_nykaa,
 )
 exhib_src, exhib_status = _resolve_source(
-    [EXHIB_B2B_DEFAULT_NAME],
+    EXHIB_B2B_ALT_NAMES,
     ["*Exhibition*B2B*.xlsx", "*Exhibition*.xlsx"],
     EXHIB_B2B_DEFAULT_NAME,
     keyword_tokens=["exhibition", "b2b"],
     uploaded_obj=sb_up_exhib,
+)
+exhib_mtime = (
+    float(getattr(exhib_src, "size", 0))
+    if (exhib_src is not None and not isinstance(exhib_src, str))
+    else (
+        os.path.getmtime(exhib_src)
+        if (isinstance(exhib_src, str) and os.path.isfile(exhib_src))
+        else 0.0
+    )
 )
 
 with st.sidebar:
@@ -2484,10 +2746,20 @@ def render_combined_channels_page():
   df_nykaa = (
       load_nykaa_data(nykaa_src) if nykaa_src is not None else pd.DataFrame()
   )
-  df_exhib_sales, df_exhib_exp, _ = (
-      load_exhibition_b2b_data(exhib_src)
+  df_exh_only, df_b2b_only, df_b2b_ret_comb, _, df_exhib_exp = (
+      load_exhibition_b2b_data(exhib_src, file_mtime=exhib_mtime)
       if exhib_src is not None
-      else (pd.DataFrame(), pd.DataFrame(), pd.DataFrame())
+      else (
+          pd.DataFrame(),
+          pd.DataFrame(),
+          pd.DataFrame(),
+          pd.DataFrame(),
+          pd.DataFrame(),
+      )
+  )
+  df_exhib_sales = pd.concat(
+      [df for df in [df_exh_only, df_b2b_only] if not df.empty],
+      ignore_index=True,
   )
 
   date_bounds = []
@@ -2556,7 +2828,7 @@ def render_combined_channels_page():
                 <div class="exec-sub">Combined Shopify + Myntra + Nykaa + Exhibition + B2B • Each Channel Calculated with Its Exact Native Revenue, Return & Dispatch Logic</div>
             </div>
         </div>
-        <div class="exec-pill">🌐 Combined Window: {disp_c_start.strftime('%d %b %Y')} — {disp_c_end.strftime('%d %b %Y')}</div>
+        <div class="exec-pill">🌐 Combined Window: {_fmt_date(disp_c_start)} — {_fmt_date(disp_c_end)}</div>
     </div>
     """)
 
@@ -2643,7 +2915,7 @@ def render_combined_channels_page():
           df_exhib_sales, "Exhibition", start_date, end_date
       ),
       "B2B": _compute_exhibition_b2b_window_summary(
-          df_exhib_sales, "B2B", start_date, end_date
+          df_exhib_sales, "B2B", start_date, end_date, df_b2b_ret=df_b2b_ret_comb
       ),
   }
 
@@ -2660,7 +2932,7 @@ def render_combined_channels_page():
           df_exhib_sales, "Exhibition", prev_start, prev_end
       ),
       "B2B": _compute_exhibition_b2b_window_summary(
-          df_exhib_sales, "B2B", prev_start, prev_end
+          df_exhib_sales, "B2B", prev_start, prev_end, df_b2b_ret=df_b2b_ret_comb
       ),
   }
 
@@ -2853,11 +3125,11 @@ def render_combined_channels_page():
 
   _html(f"""
     <div class="viz-card">
-        <div class="card-title">💡 Omnichannel Executive Pulse ({start_date.strftime('%d %b %Y')} – {end_date.strftime('%d %b %Y')})</div>
+        <div class="card-title">💡 Omnichannel Executive Pulse ({_fmt_date(start_date)} – {_fmt_date(end_date)})</div>
         <div style="font-size:13px; color:#1E293B; line-height:1.65;">
-- <b>Top Net Revenue Driver:</b> <b>{top_rev_row['Channel']}</b> leads with <b>₹{top_rev_row['Net_Revenue_INR']:,.2f}</b> Net Revenue ({top_rev_row['Net_Revenue_INR']/max(tot_net_rev,1)*100:.1f}% of total net revenue).<br>
-- <b>Highest Order Volume:</b> <b>{top_ord_row['Channel']}</b> generated <b>{int(top_ord_row['Orders_Created']):,}</b> created orders and <b>{int(top_ord_row['Orders_Dispatched']):,}</b> dispatches ({top_ord_row['Dispatch_Rate_%']:.1f}% dispatch rate).<br>
-- <b>Best Revenue Retention:</b> <b>{best_ret_row['Channel']}</b> retained <b>{best_ret_row['Net_Retention_%']:.1f}%</b> of gross revenue after channel-specific RTO & customer return deductions.
+• <b>Top Net Revenue Driver:</b> <b>{top_rev_row['Channel']}</b> leads with <b>₹{top_rev_row['Net_Revenue_INR']:,.2f}</b> Net Revenue ({top_rev_row['Net_Revenue_INR']/max(tot_net_rev,1)*100:.1f}% of total net revenue).<br>
+• <b>Highest Order Volume:</b> <b>{top_ord_row['Channel']}</b> generated <b>{int(top_ord_row['Orders_Created']):,}</b> created orders and <b>{int(top_ord_row['Orders_Dispatched']):,}</b> dispatches ({top_ord_row['Dispatch_Rate_%']:.1f}% dispatch rate).<br>
+• <b>Best Revenue Retention:</b> <b>{best_ret_row['Channel']}</b> retained <b>{best_ret_row['Net_Retention_%']:.1f}%</b> of gross revenue after channel-specific RTO & customer return deductions.
         </div>
     </div>
     """)
@@ -2972,12 +3244,12 @@ def render_combined_channels_page():
           go.Bar(
               x=["Total Expenses"],
               y=[total_operating_expenses],
-              name="Total Expenses (Exhibition + B2B)",
+              name="Total Expenses (Exhibition Operating)",
               marker=dict(color="#EF4444", cornerradius=7),
-              text=[f"INR {total_operating_expenses:,.0f}"],
+              text=[f"₹{total_operating_expenses:,.0f}"],
               textposition="outside",
               cliponaxis=False,
-              hovertemplate="Total Exhibition + B2B Expenses: INR %{y:,.2f}<extra></extra>",
+              hovertemplate="Total Exhibition Operating Expenses: ₹%{y:,.2f}<extra></extra>",
           )
       )
 
@@ -2998,13 +3270,6 @@ def render_combined_channels_page():
         fig_ch_gn, use_container_width=True, key="comb_ch_gn_chart"
     )
     _html("</div>")
-    if offline_channels_selected:
-      st.caption(
-          "Expenses show recorded Exhibition and B2B operating costs for the selected dates; "
-          "the workbook does not provide expense allocations for Shopify, Myntra, or Nykaa."
-          if expenses_loaded
-          else "Exhibition/B2B expense data is not connected for this date range."
-      )
 
   _html(f"""
     <div class="sec-header-ord">
@@ -3209,6 +3474,7 @@ def render_combined_channels_page():
         key="dl_comb_excel",
     )
     _html("</div>")
+
 
 # ==============================================================================
 # 6. PAGE 1: DAILY ANALYSIS
@@ -4437,7 +4703,7 @@ def render_shopify_page():
                 <div class="exec-sub">Every Count Scoped to Order_IDs Created in Selected Period • RTO, Exchange, Dispatch & Return Control</div>
             </div>
         </div>
-        <div class="exec-pill">📅 Created: {disp_start.strftime('%d %b %Y')} — {disp_end.strftime('%d %b %Y')}</div>
+        <div class="exec-pill">📅 Created: {_fmt_date(disp_start)} — {_fmt_date(disp_end)}</div>
     </div>
     """)
 
@@ -4900,7 +5166,7 @@ def render_shopify_page():
   if p_orders.empty:
     st.info(
         "No orders found between"
-        f" {start_date.strftime('%d %b %Y')} and {end_date.strftime('%d %b %Y')}."
+        f" {_fmt_date(start_date)} and {_fmt_date(end_date)}."
     )
     return
 
@@ -4990,7 +5256,7 @@ def render_shopify_page():
           margins=dict(l=15, r=15, t=40, b=60),
           hovermode="x unified",
       )
-      fig_dual.update_layout(bargap=0.28)
+      fig_dual.update_layout(barmode="group", bargap=0.28)
       fig_dual.update_xaxes(
           tickangle=-45, tickfont=dict(size=11, color="#475569"), nticks=18
       )
@@ -6242,10 +6508,10 @@ def render_shopify_forecast_page():
     <div class="viz-card">
         <div class="card-title">💡 Executive Forecast & Comparison Insights</div>
         <div style="font-size:13px; color:#1E293B; line-height:1.65;">
-- <b>Period Comparison ({range_start.strftime('%d %b')}–{range_end.strftime('%d %b')} vs {prev_start.strftime('%d %b')}–{prev_end.strftime('%d %b')}):</b>
+• <b>Period Comparison ({range_start.strftime('%d %b')}–{range_end.strftime('%d %b')} vs {prev_start.strftime('%d %b')}–{prev_end.strftime('%d %b')}):</b>
               Revenue changed by <b>{rev_chg_pct:+.1f}%</b> and orders changed by <b>{ord_chg_pct:+.1f}%</b>, while AOV shifted from <b>₹{prev_aov:,.0f}</b> to <b>₹{cur_aov:,.0f}</b>.<br>
-- <b>Trend & Peak Window:</b> Recent 14-day revenue trajectory is <b>{trend_dir}</b> (<b>₹{rev_slope:+,.0f}/day</b> damped slope). Highest projected day in the forecast window is <b>{best_fc_day}</b> at <b>₹{best_fc_val:,.0f}</b>.<br>
-- <b>COD & Return Watchout:</b> Current COD share is <b>{cur_cod_share:.1f}%</b> (Prev: <b>{prev_cod_share:.1f}%</b>) and historical RTO rate is <b>{cur_rto_rate:.1f}%</b> (Prev RTO orders: <b>{prev_rto_cnt:,}</b>), implying ~<b>{expected_rto_in_fc:.0f}</b> potential RTO orders across the next {horizon_days} days.
+• <b>Trend & Peak Window:</b> Recent 14-day revenue trajectory is <b>{trend_dir}</b> (<b>₹{rev_slope:+,.0f}/day</b> damped slope). Highest projected day in the forecast window is <b>{best_fc_day}</b> at <b>₹{best_fc_val:,.0f}</b>.<br>
+• <b>COD & Return Watchout:</b> Current COD share is <b>{cur_cod_share:.1f}%</b> (Prev: <b>{prev_cod_share:.1f}%</b>) and historical RTO rate is <b>{cur_rto_rate:.1f}%</b> (Prev RTO orders: <b>{prev_rto_cnt:,}</b>), implying ~<b>{expected_rto_in_fc:.0f}</b> potential RTO orders across the next {horizon_days} days.
         </div>
     </div>
     """)
@@ -6526,12 +6792,12 @@ def render_myntra_page():
         st.session_state["_last_m"] = "All Available Dates"
 
     _html(f"""
-    <div class="exec-banner">
+    <div class="exec-banner myntra">
         <div>
             <div class="exec-title">ARTH LIFE Kids Fashion — Myntra Order_Flow Hub</div>
             <div class="exec-sub">File: <b>{audit_info.get('file_name')}</b> • Sheet: <b>{audit_info.get('sheet_used')}</b> • Logic: <b>order_item_status + return_type</b> • Cohort: <b>order_date</b></div>
         </div>
-        <div class="exec-pill">📅 {st.session_state['myn_start'].strftime('%d %b %Y')} — {st.session_state['myn_end'].strftime('%d %b %Y')}</div>
+        <div class="exec-pill">📅 {_fmt_date(st.session_state['myn_start'])} — {_fmt_date(st.session_state['myn_end'])}</div>
     </div>
     """)
 
@@ -6589,9 +6855,6 @@ def render_myntra_page():
         st.info("Selected filters madhe kontyahi Myntra orders nahit.")
         return
 
-    # ==============================================================================
-    # 5. KPI CALCULATIONS & CARDS
-    # ==============================================================================
     def _calc_metrics(sub: pd.DataFrame):
         if sub.empty:
             return dict(units=0, orders=0, gross=0.0, net_deliv=0.0, deliv_comm=0.0, deliv=0, rto=0, cr=0, exch=0, in_tr=0, rto_val=0.0, cr_val=0.0)
@@ -6629,9 +6892,6 @@ def render_myntra_page():
     with s3: _html(f'<div class="sub-kpi"><div><div class="sub-kpi-lbl">Delivered Commission</div><div class="sub-kpi-val">₹{cm["deliv_comm"]:,.0f}</div></div><div class="sub-kpi-ico" style="background:#F3E8FF;">🏷️</div></div>')
     with s4: _html(f'<div class="sub-kpi"><div><div class="sub-kpi-lbl">RTO + Cust. Return Leakage</div><div class="sub-kpi-val">₹{(cm["rto_val"] + cm["cr_val"]):,.0f}</div></div><div class="sub-kpi-ico" style="background:#FEF2F2;">💸</div></div>')
 
-    # ==============================================================================
-    # 6. TABS & CHARTS (2-COLUMN STATUS & COHORT ANALYSIS)
-    # ==============================================================================
     monthly = p_df.groupby(["Year_Month", "Month_Label"], as_index=False).agg(
         Units=("Unit_Key", "count"),
         Orders=("Unique_Order_Key", "nunique"),
@@ -6820,8 +7080,8 @@ def render_myntra_page():
         <div class="viz-card">
             <div class="card-title">🔄 Sheet Reconciliation Math (Order_Flow vs. Dispatch & RTO)</div>
             <div style="font-size:13px; color:#1E293B; line-height:1.7;">
-                • <b>Dispatch Gap:</b> Order_Flow Gross (₹{audit_info.get('of_gross_all', 0):,.0f}, {audit_info.get('order_flow_rows', 0)} units) − Dispatch Total_Amount (₹{audit_info.get('disp_total_amt', 0):,.0f}, {audit_info.get('disp_rows', 0)} rows) = <b>₹{disp_gap:+,.0f}</b> · Missing in Dispatch: <code>{disp_miss_str}</code><br>
-                • <b>RTO Sheet Gap:</b> Order_Flow RTO seller_paid_amount (₹{audit_info.get('of_rto_all', 0):,.0f}) − RTO Sheet seller_price (₹{audit_info.get('rto_seller_amt', 0):,.0f}, {audit_info.get('rto_rows', 0)} rows) = <b>₹{rto_gap:+,.0f}</b> (RTO final_amount: ₹{audit_info.get('rto_final_amt', 0):,.0f}) · Missing in RTO Sheet: <code>{rto_miss_str}</code>
+• <b>Dispatch Gap:</b> Order_Flow Gross (₹{audit_info.get('of_gross_all', 0):,.0f}, {audit_info.get('order_flow_rows', 0)} units) − Dispatch Total_Amount (₹{audit_info.get('disp_total_amt', 0):,.0f}, {audit_info.get('disp_rows', 0)} rows) = <b>₹{disp_gap:+,.0f}</b> · Missing in Dispatch: <code>{disp_miss_str}</code><br>
+• <b>RTO Sheet Gap:</b> Order_Flow RTO seller_paid_amount (₹{audit_info.get('of_rto_all', 0):,.0f}) − RTO Sheet seller_price (₹{audit_info.get('rto_seller_amt', 0):,.0f}, {audit_info.get('rto_rows', 0)} rows) = <b>₹{rto_gap:+,.0f}</b> (RTO final_amount: ₹{audit_info.get('rto_final_amt', 0):,.0f}) · Missing in RTO Sheet: <code>{rto_miss_str}</code>
             </div>
         </div>
         """)
@@ -6859,6 +7119,10 @@ def render_myntra_page():
                 "text/csv",
             )
 
+
+# ==============================================================================
+# 9. PAGE 4: NYKAA ANALYSIS
+# ==============================================================================
 def render_nykaa_page():
   if nykaa_src is None:
     st.warning(
@@ -6895,7 +7159,7 @@ def render_nykaa_page():
                 <div class="exec-sub">Connected to OrderExport (16).xls • Unique Order Counts, RTO/Return, Exchange, Delivered & Net Revenue</div>
             </div>
         </div>
-        <div class="exec-pill">📅 Orders: {disp_n_start.strftime('%d %b %Y')} — {disp_n_end.strftime('%d %b %Y')}</div>
+        <div class="exec-pill">📅 Orders: {_fmt_date(disp_n_start)} — {_fmt_date(disp_n_end)}</div>
     </div>
     """)
 
@@ -6996,7 +7260,7 @@ def render_nykaa_page():
   if p_df.empty:
     st.info(
         "No Nykaa orders found between"
-        f" {start_date.strftime('%d %b %Y')} and {end_date.strftime('%d %b %Y')}."
+        f" {_fmt_date(start_date)} and {_fmt_date(end_date)}."
     )
     return
 
@@ -7618,7 +7882,7 @@ def render_nykaa_page():
 
 
 # ==============================================================================
-# 9B. PAGE 5: EXHIBITION & B2B ANALYSIS
+# 9B. PAGE 5: EXHIBITION & B2B ANALYSIS (FULL UPDATED MULTI-SHEET VERSION)
 # ==============================================================================
 def render_exhibition_b2b_page():
   if exhib_src is None:
@@ -7628,26 +7892,71 @@ def render_exhibition_b2b_page():
     )
     return
 
-  df_sales, df_exp, df_exp_sum = load_exhibition_b2b_data(exhib_src)
-  if df_sales.empty:
-    st.error("No valid sales records found in Combined_Sales_SKU_Wise.")
+  df_exh, df_b2b_s, df_b2b_r, df_b2b_aud, df_exp = load_exhibition_b2b_data(
+      exhib_src, file_mtime=exhib_mtime
+  )
+
+  with st.sidebar:
+    st.divider()
+    st.markdown("#### 🎪 Exhibition & B2B Options")
+    exclude_apr_jun_b2b_ret = st.checkbox(
+        "Exclude Apr–Jun B2B Returns (Pre-July)",
+        value=True,
+        key="exb_excl_pre_jul_ret",
+        help=(
+            "Apr–Jun मधील जुने B2B रिटर्न बार वगळण्यासाठी सुरू ठेवा; सर्व"
+            " रिटर्न्स पाहण्यासाठी बंद करा."
+        ),
+    )
+
+  if exclude_apr_jun_b2b_ret:
+    if not df_b2b_r.empty and "Date_dt" in df_b2b_r.columns:
+      df_b2b_r = df_b2b_r[
+          df_b2b_r["Date_dt"].isna() | (df_b2b_r["Date_dt"].dt.month >= 7)
+      ].copy()
+    if not df_b2b_aud.empty and "Date_dt" in df_b2b_aud.columns:
+      df_b2b_aud = df_b2b_aud[
+          df_b2b_aud["Date_dt"].isna() | (df_b2b_aud["Date_dt"].dt.month >= 7)
+      ].copy()
+
+  date_series_list = [
+      pd.to_datetime(df["Date_dt"], errors="coerce").dropna()
+      for df in [df_exh, df_b2b_s, df_b2b_r, df_exp]
+      if not df.empty and "Date_dt" in df.columns
+  ]
+  all_dates = (
+      pd.concat(date_series_list, ignore_index=True)
+      if date_series_list
+      else pd.Series(dtype="datetime64[ns]")
+  )
+  if all_dates.empty:
+    st.error("No valid dates found in Combined_Exhibition_and_B2B_Analysis.xlsx.")
     return
 
-  valid_dates = df_sales["Date_dt"].dropna()
-  if valid_dates.empty:
-    st.error("No valid dates found in Combined_Sales_SKU_Wise.")
-    return
-
-  min_d = valid_dates.min().date()
-  max_d = valid_dates.max().date()
+  min_d = _to_safe_date(all_dates.min(), datetime.date(2026, 4, 1))
+  max_d = _to_safe_date(all_dates.max(), min_d)
+  if min_d > max_d:
+    min_d, max_d = max_d, min_d
 
   avail_months = sorted(
-      valid_dates.dt.to_period("M").astype(str).unique().tolist(), reverse=True
+      all_dates.dt.to_period("M").astype(str).unique().tolist(), reverse=True
   )
-  _sync_refresh_dates("exb", min_d, max_d, min_d, max_d)
 
-  disp_s = min(max(st.session_state.get("exb_start_date", min_d), min_d), max_d)
-  disp_e = min(max(st.session_state.get("exb_end_date", max_d), min_d), max_d)
+  src_sig = f"{exhib_status}_{exhib_mtime}_{min_d}_{max_d}_{exclude_apr_jun_b2b_ret}"
+  if st.session_state.get("_exb_src_sig") != src_sig:
+    st.session_state["_exb_src_sig"] = src_sig
+    st.session_state["exb_start_date"] = min_d
+    st.session_state["exb_end_date"] = max_d
+    st.session_state["_exb_last_m"] = "All Available Dates"
+
+  st.session_state["exb_start_date"] = min(
+      max(_to_safe_date(st.session_state.get("exb_start_date"), min_d), min_d),
+      max_d,
+  )
+  st.session_state["exb_end_date"] = min(
+      max(_to_safe_date(st.session_state.get("exb_end_date"), max_d), min_d),
+      max_d,
+  )
 
   _html(f"""
     <div class="exec-banner combined">
@@ -7655,10 +7964,10 @@ def render_exhibition_b2b_page():
             {LOGO_BANNER_HTML}
             <div>
                 <div class="exec-title">ARTH LIFE Kids Fashion — Exhibition & B2B Analysis</div>
-                <div class="exec-sub">Offline Exhibitions & Wholesale B2B • Section 1: Sales Analysis & Section 2: Expenses Analysis</div>
+                <div class="exec-sub">Exhibition Sales & Expenses + B2B Sales, Returns, Customer Scorecard & Return Audit</div>
             </div>
         </div>
-        <div class="exec-pill">🎪 Selected: {disp_s.strftime('%d %b %Y')} — {disp_e.strftime('%d %b %Y')}</div>
+        <div class="exec-pill">🎪 Selected: {_fmt_date(st.session_state['exb_start_date'])} — {_fmt_date(st.session_state['exb_end_date'])}</div>
     </div>
     """)
 
@@ -7671,15 +7980,15 @@ def render_exhibition_b2b_page():
         key="exb_month_sel",
     )
 
-  if sel_month == "All Available Dates":
-    def_s, def_e = min_d, max_d
-  else:
-    def_s, def_e = _month_bounds(sel_month, min_d, max_d)
-
   if st.session_state.get("_exb_last_m") != sel_month:
     st.session_state["_exb_last_m"] = sel_month
-    st.session_state["exb_start_date"] = def_s
-    st.session_state["exb_end_date"] = def_e
+    if sel_month == "All Available Dates":
+      st.session_state["exb_start_date"] = min_d
+      st.session_state["exb_end_date"] = max_d
+    else:
+      ms, me = _month_bounds(sel_month, min_d, max_d)
+      st.session_state["exb_start_date"] = ms
+      st.session_state["exb_end_date"] = me
     st.rerun()
 
   with f2:
@@ -7697,500 +8006,862 @@ def render_exhibition_b2b_page():
         key="exb_end_date",
     )
 
-  all_types = sorted(df_sales["Sale_Type"].unique().tolist())
-  all_cities = sorted(df_sales["City"].unique().tolist())
+  all_cities = (
+      sorted(df_exh["City"].unique().tolist()) if not df_exh.empty else []
+  )
+  all_parties = sorted(
+      set(
+          (df_b2b_s["Party_Name"].tolist() if not df_b2b_s.empty else [])
+          + (df_b2b_r["Party_Name"].tolist() if not df_b2b_r.empty else [])
+      )
+  )
 
   with f4:
-    sel_types = st.multiselect(
-        "🏷️ Sale Type",
-        options=all_types,
-        default=all_types,
-        key="exb_sale_type",
-    )
-  with f5:
     sel_cities = st.multiselect(
-        "📍 City",
+        "📍 Exhibition City",
         options=all_cities,
         default=all_cities,
         key="exb_city",
     )
+  with f5:
+    sel_parties = st.multiselect(
+        "🏢 B2B Party",
+        options=all_parties,
+        default=all_parties,
+        key="exb_party",
+    )
 
-  if not sel_types:
-    sel_types = all_types
   if not sel_cities:
     sel_cities = all_cities
+  if not sel_parties:
+    sel_parties = all_parties
   if start_date > end_date:
     st.error("Start Date must be on or before End Date.")
     return
 
-  p_sales = df_sales[
-      (df_sales["Date_dt"].dt.date >= start_date)
-      & (df_sales["Date_dt"].dt.date <= end_date)
-      & (df_sales["Sale_Type"].isin(sel_types))
-      & (df_sales["City"].isin(sel_cities))
-  ].copy()
-
-  if not df_exp.empty:
-    p_exp = df_exp[
-        (df_exp["Date_dt"].dt.date >= start_date)
-        & (df_exp["Date_dt"].dt.date <= end_date)
-        & (df_exp["City"].isin(sel_cities))
-    ].copy()
-  else:
-    p_exp = pd.DataFrame()
-
-  tot_gross_sales = float(p_sales["Total_Amount"].sum()) if not p_sales.empty else 0.0
-  tot_discount = float(p_sales["Discount"].sum()) if not p_sales.empty else 0.0
-  tot_net_sales = float(p_sales["Net_Revenue"].sum()) if not p_sales.empty else 0.0
-  exhib_net = (
-      float(p_sales[p_sales["Sale_Type"] == "Exhibition"]["Net_Revenue"].sum())
-      if not p_sales.empty
-      else 0.0
+  p_exh = (
+      df_exh[
+          df_exh["Date_dt"].notna()
+          & (df_exh["Date_dt"].dt.date >= start_date)
+          & (df_exh["Date_dt"].dt.date <= end_date)
+          & (df_exh["City"].isin(sel_cities))
+      ].copy()
+      if not df_exh.empty
+      else pd.DataFrame()
   )
-  b2b_net = (
-      float(p_sales[p_sales["Sale_Type"] == "B2B"]["Net_Revenue"].sum())
-      if not p_sales.empty
-      else 0.0
+  p_exp = (
+      df_exp[
+          df_exp["Date_dt"].notna()
+          & (df_exp["Date_dt"].dt.date >= start_date)
+          & (df_exp["Date_dt"].dt.date <= end_date)
+          & (df_exp["City"].isin(sel_cities + ["All/Various"]))
+      ].copy()
+      if not df_exp.empty
+      else pd.DataFrame()
   )
-  tot_qty = int(p_sales["Quantity"].sum()) if not p_sales.empty else 0
-  tot_bills = int(p_sales["Bill_Or_Voucher_No"].nunique()) if not p_sales.empty else 0
-
-  tot_op_exp = float(p_exp["Amount"].sum()) if not p_exp.empty else 0.0
-  net_contribution = tot_net_sales - tot_op_exp
-  exp_ratio_pct = (
-      (tot_op_exp / tot_net_sales * 100.0) if tot_net_sales > 0 else 0.0
+  p_b2b_s = (
+      df_b2b_s[
+          df_b2b_s["Date_dt"].notna()
+          & (df_b2b_s["Date_dt"].dt.date >= start_date)
+          & (df_b2b_s["Date_dt"].dt.date <= end_date)
+          & (df_b2b_s["Party_Name"].isin(sel_parties))
+      ].copy()
+      if not df_b2b_s.empty
+      else pd.DataFrame()
+  )
+  p_b2b_r = (
+      df_b2b_r[
+          df_b2b_r["Date_dt"].notna()
+          & (df_b2b_r["Date_dt"].dt.date >= start_date)
+          & (df_b2b_r["Date_dt"].dt.date <= end_date)
+          & (df_b2b_r["Party_Name"].isin(sel_parties))
+      ].copy()
+      if not df_b2b_r.empty
+      else pd.DataFrame()
+  )
+  p_b2b_aud = (
+      df_b2b_aud[
+          df_b2b_aud["Date_dt"].notna()
+          & (df_b2b_aud["Date_dt"].dt.date >= start_date)
+          & (df_b2b_aud["Date_dt"].dt.date <= end_date)
+          & (df_b2b_aud["Party_Name"].isin(sel_parties))
+      ].copy()
+      if not df_b2b_aud.empty
+      else pd.DataFrame()
   )
 
+  exh_gross = float(p_exh["Total_Amount"].sum()) if not p_exh.empty else 0.0
+  exh_net = float(p_exh["Net_Revenue"].sum()) if not p_exh.empty else 0.0
+  exh_qty = int(p_exh["Quantity"].sum()) if not p_exh.empty else 0
+  exh_bills = int(p_exh["Bill_No"].nunique()) if not p_exh.empty else 0
+  exh_exp_tot = float(p_exp["Amount"].sum()) if not p_exp.empty else 0.0
+  exh_profit = exh_net - exh_exp_tot
+
+  b2b_gross_sale = (
+      float(p_b2b_s["Taxable_Value"].sum()) if not p_b2b_s.empty else 0.0
+  )
+  b2b_sold_qty = int(p_b2b_s["Quantity"].sum()) if not p_b2b_s.empty else 0
+  b2b_inv_cnt = int(p_b2b_s["Voucher_No"].nunique()) if not p_b2b_s.empty else 0
+
+  b2b_ret_val = (
+      float(p_b2b_r["Return_Taxable"].sum()) if not p_b2b_r.empty else 0.0
+  )
+  b2b_ret_qty = int(p_b2b_r["Return_Qty"].sum()) if not p_b2b_r.empty else 0
+  b2b_cn_cnt = int(p_b2b_r["Voucher_No"].nunique()) if not p_b2b_r.empty else 0
+
+  b2b_net_sale = b2b_gross_sale - b2b_ret_val
+  b2b_net_qty = b2b_sold_qty - b2b_ret_qty
+  b2b_ret_pct = (
+      (b2b_ret_val / b2b_gross_sale * 100.0) if b2b_gross_sale > 0 else 0.0
+  )
+
+  total_net_product_sale = exh_net + b2b_net_sale
+  total_net_product_qty = exh_qty + b2b_net_qty
+
+  st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+
+  # Original KPI Card Format (.kpi-card + .kpi-ico + .kpi-tag)
   k1, k2, k3, k4, k5 = st.columns(5)
   with k1:
     _html(f"""
         <div class="kpi-card">
             <div>
-                <div class="kpi-lbl">Total Net Sales</div>
-                <div class="kpi-val">₹{tot_net_sales:,.0f}</div>
-                <span class="kpi-tag" style="background:#EEF2FF; color:#4F46E5;">Gross: ₹{tot_gross_sales:,.0f} · Disc: ₹{tot_discount:,.0f}</span>
+                <div class="kpi-lbl">Exhibition Product Sale</div>
+                <div class="kpi-val">₹{exh_net:,.0f}</div>
+                <span class="kpi-tag" style="background:#EEF2FF; color:#4F46E5;">Count: {exh_qty:,} Qty · {exh_bills:,} Bills</span>
             </div>
-            <div class="kpi-ico" style="background:#EEF2FF;">💰</div>
+            <div class="kpi-ico" style="background:#EEF2FF;">🎪</div>
         </div>
         """)
   with k2:
     _html(f"""
         <div class="kpi-card">
             <div>
-                <div class="kpi-lbl">Exhibition / B2B Split</div>
-                <div class="kpi-val">₹{exhib_net/1e5:.2f}L / ₹{b2b_net/1e5:.2f}L</div>
-                <span class="kpi-tag" style="background:#F5F3FF; color:#7C3AED;">Exhib {exhib_net/max(tot_net_sales,1)*100:.1f}% · B2B {b2b_net/max(tot_net_sales,1)*100:.1f}%</span>
+                <div class="kpi-lbl">B2B Product Sale</div>
+                <div class="kpi-val">₹{b2b_gross_sale:,.0f}</div>
+                <span class="kpi-tag" style="background:#F5F3FF; color:#7C3AED;">Count: {b2b_sold_qty:,} Qty · Net: ₹{b2b_net_sale:,.0f}</span>
             </div>
-            <div class="kpi-ico" style="background:#F5F3FF;">🏪</div>
+            <div class="kpi-ico" style="background:#F5F3FF;">🏢</div>
         </div>
         """)
   with k3:
     _html(f"""
         <div class="kpi-card">
             <div>
-                <div class="kpi-lbl">Total Units & Bills</div>
-                <div class="kpi-val">{tot_qty:,} Qty</div>
-                <span class="kpi-tag" style="background:#ECFEFF; color:#0891B2;">{tot_bills:,} Unique Bills / Vouchers</span>
+                <div class="kpi-lbl">Total Product Sale (Exh + B2B)</div>
+                <div class="kpi-val">₹{total_net_product_sale:,.0f}</div>
+                <span class="kpi-tag" style="background:#ECFDF5; color:#059669;">Total Count: {total_net_product_qty:,} Qty</span>
             </div>
-            <div class="kpi-ico" style="background:#ECFEFF;">📦</div>
+            <div class="kpi-ico" style="background:#ECFDF5;">🛍️</div>
         </div>
         """)
   with k4:
     _html(f"""
         <div class="kpi-card">
             <div>
-                <div class="kpi-lbl">Operating Expenses</div>
-                <div class="kpi-val">₹{tot_op_exp:,.0f}</div>
-                <span class="kpi-tag" style="background:#FEF2F2; color:#DC2626;">{exp_ratio_pct:.1f}% of Net Sales</span>
+                <div class="kpi-lbl">B2B Return Sale & Count</div>
+                <div class="kpi-val">₹{b2b_ret_val:,.0f}</div>
+                <span class="kpi-tag" style="background:#FFF1F2; color:#BE123C;">Count: {b2b_ret_qty:,} Qty ({b2b_ret_pct:.1f}%) · {b2b_cn_cnt:,} CNs</span>
             </div>
-            <div class="kpi-ico" style="background:#FEF2F2;">💸</div>
+            <div class="kpi-ico" style="background:#FFF1F2;">↩️</div>
         </div>
         """)
   with k5:
     _html(f"""
         <div class="kpi-card">
             <div>
-                <div class="kpi-lbl">Net Contribution</div>
-                <div class="kpi-val">₹{net_contribution:,.0f}</div>
-                <span class="kpi-tag" style="background:#ECFDF5; color:#059669;">Sales − Operating Expenses</span>
+                <div class="kpi-lbl">Exhibition Expenses & P&L</div>
+                <div class="kpi-val">₹{exh_exp_tot:,.0f}</div>
+                <span class="kpi-tag" style="background:#ECFEFF; color:#0891B2;">Contribution: ₹{exh_profit:,.0f}</span>
             </div>
-            <div class="kpi-ico" style="background:#ECFDF5;">📈</div>
+            <div class="kpi-ico" style="background:#ECFEFF;">💸</div>
         </div>
         """)
 
   st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
 
+  # Section 1: Exhibition Sales & Expenses
   _html(f"""
     <div class="sec-header-rev">
-        <div class="sec-title">💰 Section 1: Sales Analysis (Exhibition & B2B — Net Sales: ₹{tot_net_sales:,.0f})</div>
-        <div class="sec-sub">Monthly Revenue Trend (Exhibition vs B2B), City-Wise Performance, Top Selling SKUs & Payment Mix</div>
+        <div class="sec-title">🎪 Section 1: Exhibition Sales & Expenses (Sales: ₹{exh_net:,.0f} | Qty: {exh_qty:,} | Expenses: ₹{exh_exp_tot:,.0f})</div>
+        <div class="sec-sub">Monthly Sales vs. Operating Expenses, Expense Categories, City Mix & Event-Wise P&L</div>
     </div>
     """)
 
-  if p_sales.empty:
-    st.info("No sales records found for the selected filters.")
-  else:
-    s1_l, s1_r = st.columns([1.6, 1.1])
-    with s1_l:
-      _html(
-          '<div class="card-box"><div class="card-title">📊 Monthly Net Sales'
-          " Trend (Exhibition vs. B2B)</div>"
-      )
-      m_sales = (
-          p_sales.groupby(["Year_Month", "Sale_Type"])["Net_Revenue"]
-          .sum()
-          .unstack(fill_value=0.0)
-          .sort_index()
-      )
-      if not m_sales.empty:
-        fig_ms = go.Figure()
-        for stype, col_hex in [("Exhibition", "#4F46E5"), ("B2B", "#10B981")]:
-          if stype in m_sales.columns:
-            fig_ms.add_trace(
-                go.Bar(
-                    x=m_sales.index.tolist(),
-                    y=m_sales[stype],
-                    name=stype,
-                    marker=dict(color=col_hex, cornerradius=6),
-                    text=[
-                        f"₹{v/1e5:.2f}L" if v >= 100000 else (f"₹{v/1000:.0f}k" if v > 0 else "")
-                        for v in m_sales[stype]
-                    ],
-                    textposition="outside",
-                    cliponaxis=False,
-                )
-            )
-        max_ms_y = max(float(m_sales.max().max()) * 1.28, 1000.0)
-        _style_fig(
-            fig_ms,
-            height=370,
-            margins=dict(l=12, r=12, t=32, b=30),
-            hovermode="x unified",
-        )
-        fig_ms.update_layout(barmode="group", bargap=0.25)
-        fig_ms.update_yaxes(range=[0, max_ms_y])
-        st.plotly_chart(fig_ms, use_container_width=True, key="exb_monthly_sales")
-      else:
-        st.info("No monthly sales data for selected filters.")
-      _html("</div>")
-
-    with s1_r:
-      _html(
-          '<div class="card-box"><div class="card-title">📍 City-Wise Net'
-          " Sales (₹)</div>"
-      )
-      city_s = (
-          p_sales.groupby("City")["Net_Revenue"]
-          .sum()
-          .reset_index()
-          .sort_values("Net_Revenue", ascending=True)
-          .tail(10)
-      )
-      if not city_s.empty:
-        fig_city = go.Figure(
-            go.Bar(
-                y=city_s["City"],
-                x=city_s["Net_Revenue"],
-                orientation="h",
-                marker=dict(color="#0EA5E9", cornerradius=7),
-                text=[
-                    f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
-                    for v in city_s["Net_Revenue"]
-                ],
-                textposition="outside",
-                cliponaxis=False,
-            )
-        )
-        _style_fig(
-            fig_city,
-            height=370,
-            margins=dict(l=10, r=65, t=20, b=20),
-            showlegend=False,
-        )
-        fig_city.update_xaxes(
-            range=[0, max(float(city_s["Net_Revenue"].max()) * 1.28, 1000.0)]
-        )
-        st.plotly_chart(fig_city, use_container_width=True, key="exb_city_sales")
-      else:
-        st.info("No city-wise sales data available.")
-      _html("</div>")
-
-    s2_l, s2_r = st.columns([1.2, 1.0])
-    with s2_l:
-      _html(
-          '<div class="card-box"><div class="card-title">🏆 Top 10 SKUs by'
-          " Net Revenue</div>"
-      )
-      top_sku = (
-          p_sales[p_sales["SKU_Clean"].str.upper() != "UNKNOWN"]
-          .groupby("SKU_Clean")
-          .agg(Net_Revenue=("Net_Revenue", "sum"), Qty=("Quantity", "sum"))
-          .sort_values("Net_Revenue", ascending=False)
-          .head(10)
-          .iloc[::-1]
-          .reset_index()
-      )
-      if not top_sku.empty:
-        fig_sku = go.Figure(
-            go.Bar(
-                y=top_sku["SKU_Clean"],
-                x=top_sku["Net_Revenue"],
-                orientation="h",
-                marker=dict(color="#8B5CF6", cornerradius=6),
-                text=[
-                    f"₹{r:,.0f} ({int(q)} qty)"
-                    for r, q in zip(top_sku["Net_Revenue"], top_sku["Qty"])
-                ],
-                textposition="outside",
-                cliponaxis=False,
-            )
-        )
-        _style_fig(
-            fig_sku,
-            height=360,
-            margins=dict(l=10, r=95, t=15, b=15),
-            showlegend=False,
-        )
-        fig_sku.update_xaxes(
-            range=[0, max(float(top_sku["Net_Revenue"].max()) * 1.32, 1000.0)]
-        )
-        st.plotly_chart(fig_sku, use_container_width=True, key="exb_top_sku")
-      else:
-        st.info("No SKU data available for selected filters.")
-      _html("</div>")
-
-    with s2_r:
-      _html(
-          '<div class="card-box"><div class="card-title">💳 Payment Method'
-          " Mix (Net Revenue)</div>"
-      )
-      pm_df = (
-          p_sales.groupby("Payment_Method")["Net_Revenue"]
-          .sum()
-          .reset_index()
-          .sort_values("Net_Revenue", ascending=False)
-      )
-      pm_df = pm_df[pm_df["Net_Revenue"] > 0]
-      if not pm_df.empty:
-        st.plotly_chart(
-            _make_donut_fig(
-                pm_df["Payment_Method"].tolist(),
-                pm_df["Net_Revenue"].tolist(),
-                ["#4F46E5", "#10B981", "#0EA5E9", "#F59E0B", "#EC4899", "#8B5CF6"],
-                f"<b>₹{tot_net_sales/1e5:.2f}L</b><br>Net Sales",
-            ),
-            use_container_width=True,
-            key="exb_pm_donut",
-        )
-      else:
-        st.info("No payment breakdown available.")
-      _html("</div>")
-
-  _html(f"""
-    <div class="sec-header-rto">
-        <div class="sec-title">💸 Section 2: Expenses Analysis (Total Operating Expenses: ₹{tot_op_exp:,.0f})</div>
-        <div class="sec-sub">Category-Wise Expense Breakdown, Monthly Expense Trend & Event-Wise Sales vs. Expenses P&L</div>
-    </div>
-    """)
-
-  if p_exp.empty:
-    st.info("No operating expense records found for the selected date range / city.")
-    return
-
-  e1_l, e1_r = st.columns([1.05, 1.45])
+  e1_l, e1_r = st.columns([1.45, 1.05])
   with e1_l:
     _html(
-        '<div class="card-box"><div class="card-title">🍩 Expense Category'
-        " Share (Operating Expenses)</div>"
+        '<div class="card-box"><div class="card-title">📊 Monthly Exhibition Net'
+        " Sales vs. Operating Expenses (₹)</div>"
     )
-    cat_df = (
-        p_exp.groupby("Expense_Category")["Amount"]
-        .sum()
-        .reset_index()
-        .sort_values("Amount", ascending=False)
+    m_exh_s = (
+        p_exh.groupby("Year_Month")["Net_Revenue"].sum().rename("Exh_Sales")
+        if not p_exh.empty
+        else pd.Series(dtype=float, name="Exh_Sales")
     )
-    cat_df = cat_df[cat_df["Amount"] > 0]
-    if not cat_df.empty:
-      st.plotly_chart(
-          _make_donut_fig(
-              cat_df["Expense_Category"].tolist(),
-              cat_df["Amount"].tolist(),
-              [
-                  "#EF4444",
-                  "#F97316",
-                  "#F59E0B",
-                  "#8B5CF6",
-                  "#0EA5E9",
-                  "#10B981",
-                  "#EC4899",
-                  "#64748B",
-              ],
-              f"<b>₹{tot_op_exp/1e5:.2f}L</b><br>Expenses",
-          ),
-          use_container_width=True,
-          key="exb_exp_donut",
-      )
-    else:
-      st.info("No positive expense categories in selected window.")
-    _html("</div>")
-
-  with e1_r:
-    _html(
-        '<div class="card-box"><div class="card-title">📊 Expense Category'
-        " Breakdown (₹)</div>"
+    m_exh_e = (
+        p_exp.groupby("Year_Month")["Amount"].sum().rename("Exh_Expenses")
+        if not p_exp.empty
+        else pd.Series(dtype=float, name="Exh_Expenses")
     )
-    if not cat_df.empty:
-      cat_bar = cat_df.head(10).iloc[::-1]
-      fig_ecat = go.Figure(
+    m_exh_df = pd.concat([m_exh_s, m_exh_e], axis=1).fillna(0.0).sort_index()
+    if not m_exh_df.empty:
+      fig_me = go.Figure()
+      fig_me.add_trace(
           go.Bar(
-              y=cat_bar["Expense_Category"],
-              x=cat_bar["Amount"],
-              orientation="h",
-              marker=dict(color="#EF4444", cornerradius=7),
+              x=m_exh_df.index.tolist(),
+              y=m_exh_df["Exh_Sales"],
+              name="Exhibition Net Sales (₹)",
+              marker=dict(color="#4F46E5", cornerradius=6),
               text=[
-                  f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
-                  for v in cat_bar["Amount"]
+                  f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v/1000:.0f}k"
+                  for v in m_exh_df["Exh_Sales"]
+              ],
+              textposition="outside",
+              cliponaxis=False,
+          )
+      )
+      fig_me.add_trace(
+          go.Bar(
+              x=m_exh_df.index.tolist(),
+              y=m_exh_df["Exh_Expenses"],
+              name="Operating Expenses (₹)",
+              marker=dict(color="#EF4444", cornerradius=6),
+              text=[
+                  f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v/1000:.0f}k"
+                  for v in m_exh_df["Exh_Expenses"]
               ],
               textposition="outside",
               cliponaxis=False,
           )
       )
       _style_fig(
-          fig_ecat,
-          height=370,
-          margins=dict(l=10, r=70, t=20, b=20),
-          showlegend=False,
+          fig_me,
+          height=350,
+          margins=dict(l=12, r=12, t=32, b=30),
+          hovermode="x unified",
       )
-      fig_ecat.update_xaxes(
-          range=[0, max(float(cat_bar["Amount"].max()) * 1.28, 1000.0)]
+      fig_me.update_layout(barmode="group", bargap=0.25)
+      fig_me.update_yaxes(
+          range=[0, max(float(m_exh_df.max().max()) * 1.28, 1000.0)]
       )
-      st.plotly_chart(fig_ecat, use_container_width=True, key="exb_exp_cat_bar")
+      st.plotly_chart(fig_me, use_container_width=True, key="exb_m_se_hub")
     else:
-      st.info("No expense category data available.")
+      st.info("No monthly exhibition data for selected filters.")
     _html("</div>")
 
-  _html(
-      '<div class="card-box"><div class="card-title">📅 Monthly Operating'
-      " Expenses Trend (₹)</div>"
-  )
-  m_exp = (
-      p_exp.groupby("Year_Month")["Amount"]
-      .sum()
-      .reset_index()
-      .sort_values("Year_Month")
-  )
-  if not m_exp.empty:
-    fig_mexp = go.Figure(
-        go.Bar(
-            x=m_exp["Year_Month"],
-            y=m_exp["Amount"],
-            name="Operating Expenses (₹)",
-            marker=dict(color="#F97316", cornerradius=6),
-            text=[
-                f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
-                for v in m_exp["Amount"]
-            ],
-            textposition="outside",
-            cliponaxis=False,
-        )
+  with e1_r:
+    _html(
+        '<div class="card-box"><div class="card-title">🍩 Expense Category'
+        " Breakdown (₹)</div>"
     )
-    _style_fig(
-        fig_mexp,
-        height=310,
-        margins=dict(l=12, r=12, t=28, b=24),
-        showlegend=False,
-    )
-    fig_mexp.update_yaxes(
-        range=[0, max(float(m_exp["Amount"].max()) * 1.28, 1000.0)]
-    )
-    st.plotly_chart(fig_mexp, use_container_width=True, key="exb_monthly_exp")
-  _html("</div>")
-
-  _html(
-      '<div class="card-box"><div class="card-title">⚖️ Exhibition / Event'
-      " Wise: Net Sales vs. Operating Expenses</div>"
-  )
-  ev_sales = (
-      p_sales[p_sales["Sale_Type"] == "Exhibition"]
-      .groupby("Channel_Name")["Net_Revenue"]
-      .sum()
-      .rename("Net_Sales")
-      if not p_sales.empty
-      else pd.Series(dtype=float, name="Net_Sales")
-  )
-  ev_exp = (
-      p_exp.groupby("Channel_Name")["Amount"]
-      .sum()
-      .rename("Operating_Expenses")
-  )
-  ev_pnl = (
-      pd.concat([ev_sales, ev_exp], axis=1)
-      .fillna(0.0)
-      .reset_index()
-      .rename(columns={"index": "Channel_Name"})
-  )
-  ev_pnl["Net_Contribution"] = (
-      ev_pnl["Net_Sales"] - ev_pnl["Operating_Expenses"]
-  ).round(2)
-  ev_pnl["Expense_%"] = np.where(
-      ev_pnl["Net_Sales"] > 0,
-      (ev_pnl["Operating_Expenses"] / ev_pnl["Net_Sales"] * 100.0).round(1),
-      0.0,
-  )
-  ev_pnl["Net_Sales"] = ev_pnl["Net_Sales"].round(2)
-  ev_pnl["Operating_Expenses"] = ev_pnl["Operating_Expenses"].round(2)
-  ev_pnl = ev_pnl.sort_values("Net_Sales", ascending=False)
-
-  if not ev_pnl.empty:
-    top_ev = ev_pnl.head(12)
-    fig_ev = go.Figure()
-    fig_ev.add_trace(
-        go.Bar(
-            x=top_ev["Channel_Name"].apply(
-                lambda s: s[:26] + "..." if len(s) > 26 else s
+    if not p_exp.empty:
+      cat_df = (
+          p_exp.groupby("Expense_Category")["Amount"]
+          .sum()
+          .reset_index()
+          .sort_values("Amount", ascending=False)
+      )
+      cat_df = cat_df[cat_df["Amount"] > 0]
+      if not cat_df.empty:
+        st.plotly_chart(
+            _make_donut_fig(
+                cat_df["Expense_Category"].tolist(),
+                cat_df["Amount"].tolist(),
+                [
+                    "#EF4444",
+                    "#F97316",
+                    "#F59E0B",
+                    "#8B5CF6",
+                    "#0EA5E9",
+                    "#10B981",
+                    "#EC4899",
+                    "#64748B",
+                ],
+                f"<b>₹{exh_exp_tot/1e5:.2f}L</b><br>Expenses",
             ),
-            y=top_ev["Net_Sales"],
-            name="Net Sales (₹)",
-            marker=dict(color="#10B981", cornerradius=5),
+            use_container_width=True,
+            key="exb_cat_dn_hub",
         )
-    )
-    fig_ev.add_trace(
-        go.Bar(
-            x=top_ev["Channel_Name"].apply(
-                lambda s: s[:26] + "..." if len(s) > 26 else s
-            ),
-            y=top_ev["Operating_Expenses"],
-            name="Operating Expenses (₹)",
-            marker=dict(color="#EF4444", cornerradius=5),
-        )
-    )
-    _style_fig(
-        fig_ev,
-        height=390,
-        margins=dict(l=12, r=12, t=32, b=90),
-        hovermode="x unified",
-    )
-    fig_ev.update_layout(barmode="group", bargap=0.22)
-    fig_ev.update_xaxes(tickangle=-35)
-    st.plotly_chart(fig_ev, use_container_width=True, key="exb_ev_sales_vs_exp")
+      else:
+        st.info("No positive expense categories.")
+    else:
+      st.info("No operating expense data available.")
+    _html("</div>")
 
+  e2_l, e2_r = st.columns([1.15, 1.35])
+  with e2_l:
+    _html(
+        '<div class="card-box"><div class="card-title">📍 City-Wise Exhibition'
+        " Net Sales & Qty</div>"
+    )
+    if not p_exh.empty:
+      city_s = (
+          p_exh.groupby("City", as_index=False)
+          .agg(Net_Revenue=("Net_Revenue", "sum"), Qty=("Quantity", "sum"))
+          .sort_values("Net_Revenue", ascending=True)
+      )
+      fig_city = go.Figure(
+          go.Bar(
+              y=city_s["City"],
+              x=city_s["Net_Revenue"],
+              orientation="h",
+              marker=dict(color="#0EA5E9", cornerradius=7),
+              text=[
+                  f"₹{v/1e5:.2f}L ({int(q):,} qty)"
+                  if v >= 100000
+                  else f"₹{v:,.0f} ({int(q):,} qty)"
+                  for v, q in zip(city_s["Net_Revenue"], city_s["Qty"])
+              ],
+              textposition="outside",
+              cliponaxis=False,
+          )
+      )
+      _style_fig(
+          fig_city,
+          height=320,
+          margins=dict(l=10, r=95, t=15, b=15),
+          showlegend=False,
+      )
+      fig_city.update_xaxes(
+          range=[0, max(float(city_s["Net_Revenue"].max()) * 1.32, 1000.0)]
+      )
+      st.plotly_chart(fig_city, use_container_width=True, key="exb_city_hub")
+    else:
+      st.info("No city-wise exhibition sales data.")
+    _html("</div>")
+
+  with e2_r:
+    _html(
+        '<div class="card-box"><div class="card-title">⚖️ Exhibition Event-Wise'
+        " P&L (Sales, Qty vs. Expenses)</div>"
+    )
+    ev_sales = (
+        p_exh.groupby("Channel_Name")
+        .agg(Net_Sales=("Net_Revenue", "sum"), Sale_Qty=("Quantity", "sum"))
+        if not p_exh.empty
+        else pd.DataFrame(columns=["Net_Sales", "Sale_Qty"])
+    )
+    ev_exp = (
+        p_exp.groupby("Channel_Name")["Amount"]
+        .sum()
+        .rename("Operating_Expenses")
+        if not p_exp.empty
+        else pd.Series(dtype=float, name="Operating_Expenses")
+    )
+    ev_pnl = (
+        ev_sales.join(ev_exp, how="outer")
+        .fillna(0.0)
+        .reset_index()
+        .rename(columns={"index": "Exhibition_Name"})
+    )
+    ev_pnl["Sale_Qty"] = ev_pnl["Sale_Qty"].astype(int)
+    ev_pnl["Net_Profit"] = (
+        ev_pnl["Net_Sales"] - ev_pnl["Operating_Expenses"]
+    ).round(2)
+    ev_pnl["Expense_%"] = np.where(
+        ev_pnl["Net_Sales"] > 0,
+        (ev_pnl["Operating_Expenses"] / ev_pnl["Net_Sales"] * 100.0).round(1),
+        0.0,
+    )
+    for c_r in ["Net_Sales", "Operating_Expenses"]:
+      ev_pnl[c_r] = ev_pnl[c_r].round(2)
+    ev_pnl = ev_pnl.sort_values("Net_Sales", ascending=False)
     _safe_dataframe(
-        ev_pnl, use_container_width=True, height=250, hide_index=True
+        ev_pnl, use_container_width=True, height=320, hide_index=True
     )
-    st.download_button(
-        label="📊 Download Exhibition & B2B Sales + Expenses Report (Excel)",
-        data=_to_excel_bytes({
-            "Event_Sales_vs_Expenses": ev_pnl,
-            "Filtered_Sales": p_sales,
-            "Operating_Expenses": p_exp,
-        }),
-        file_name=f"arth_life_exhibition_b2b_{start_date}_{end_date}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key="dl_exb_excel",
+    _html("</div>")
+
+  # Section 2: B2B Sales, Returns & Return Audit
+  _html(f"""
+    <div class="sec-header-exch">
+        <div class="sec-title">🏢 Section 2: B2B Sales & Returns Analysis (Sales: ₹{b2b_gross_sale:,.0f} / {b2b_sold_qty:,} Qty | Returns: ₹{b2b_ret_val:,.0f} / {b2b_ret_qty:,} Qty | Net: ₹{b2b_net_sale:,.0f})</div>
+        <div class="sec-sub">Monthly B2B Sales vs. Credit Note Returns, Party-Wise Summary & B2B Return Audit</div>
+    </div>
+    """)
+
+  b1_l, b1_r = st.columns([1.35, 1.15])
+  with b1_l:
+    _html(
+        '<div class="card-box"><div class="card-title">📅 Monthly B2B Taxable'
+        " Sales vs. Returns (₹)</div>"
+    )
+    m_b2b_s = (
+        p_b2b_s.groupby("Year_Month")["Taxable_Value"].sum().rename("B2B_Sales")
+        if not p_b2b_s.empty
+        else pd.Series(dtype=float, name="B2B_Sales")
+    )
+    m_b2b_r = (
+        p_b2b_r.groupby("Year_Month")["Return_Taxable"].sum().rename("B2B_Returns")
+        if not p_b2b_r.empty
+        else pd.Series(dtype=float, name="B2B_Returns")
+    )
+    m_b2b_df = pd.concat([m_b2b_s, m_b2b_r], axis=1).fillna(0.0).sort_index()
+    if not m_b2b_df.empty:
+      fig_mb = go.Figure()
+      fig_mb.add_trace(
+          go.Bar(
+              x=m_b2b_df.index.tolist(),
+              y=m_b2b_df["B2B_Sales"],
+              name="B2B Sales (₹)",
+              marker=dict(color="#10B981", cornerradius=6),
+              text=[
+                  f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v/1000:.0f}k"
+                  for v in m_b2b_df["B2B_Sales"]
+              ],
+              textposition="outside",
+              cliponaxis=False,
+          )
+      )
+      fig_mb.add_trace(
+          go.Bar(
+              x=m_b2b_df.index.tolist(),
+              y=m_b2b_df["B2B_Returns"],
+              name="B2B Returns (₹)",
+              marker=dict(color="#EF4444", cornerradius=6),
+              text=[
+                  f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v/1000:.0f}k"
+                  for v in m_b2b_df["B2B_Returns"]
+              ],
+              textposition="outside",
+              cliponaxis=False,
+          )
+      )
+      _style_fig(
+          fig_mb,
+          height=340,
+          margins=dict(l=12, r=12, t=32, b=30),
+          hovermode="x unified",
+      )
+      fig_mb.update_layout(barmode="group", bargap=0.25)
+      fig_mb.update_yaxes(
+          range=[
+              0,
+              max(
+                  float(
+                      max(m_b2b_df["B2B_Sales"].max(), m_b2b_df["B2B_Returns"].max())
+                  )
+                  * 1.28,
+                  1000.0,
+              ),
+          ]
+      )
+      st.plotly_chart(fig_mb, use_container_width=True, key="b2b_m_sr_hub")
+    else:
+      st.info("No B2B sales or return records in selected window.")
+    _html("</div>")
+
+  with b1_r:
+    _html(
+        '<div class="card-box"><div class="card-title">🏢 Party-Wise B2B'
+        " Sales, Returns & Net</div>"
+    )
+    pt_s = (
+        p_b2b_s.groupby("Party_Name").agg(
+            Sold_Qty=("Quantity", "sum"), Sales_Taxable=("Taxable_Value", "sum")
+        )
+        if not p_b2b_s.empty
+        else pd.DataFrame(columns=["Sold_Qty", "Sales_Taxable"])
+    )
+    pt_r = (
+        p_b2b_r.groupby("Party_Name").agg(
+            Ret_Qty=("Return_Qty", "sum"), Return_Taxable=("Return_Taxable", "sum")
+        )
+        if not p_b2b_r.empty
+        else pd.DataFrame(columns=["Ret_Qty", "Return_Taxable"])
+    )
+    party_tbl = (
+        pt_s.join(pt_r, how="outer")
+        .fillna(0.0)
+        .reset_index()
+        .rename(columns={"index": "Party_Name"})
+    )
+    if not party_tbl.empty:
+      party_tbl["Net_B2B"] = (
+          party_tbl["Sales_Taxable"] - party_tbl["Return_Taxable"]
+      ).round(2)
+      party_tbl["Net_Qty"] = (
+          (party_tbl["Sold_Qty"] - party_tbl["Ret_Qty"]).round(0).astype(int)
+      )
+      party_tbl["Return_%"] = np.where(
+          party_tbl["Sales_Taxable"] > 0,
+          (party_tbl["Return_Taxable"] / party_tbl["Sales_Taxable"] * 100.0).round(
+              1
+          ),
+          0.0,
+      )
+      for c_r in ["Sales_Taxable", "Return_Taxable"]:
+        party_tbl[c_r] = party_tbl[c_r].round(2)
+      for c_i in ["Sold_Qty", "Ret_Qty"]:
+        party_tbl[c_i] = party_tbl[c_i].astype(int)
+      party_tbl = party_tbl.sort_values("Sales_Taxable", ascending=False)
+      _safe_dataframe(
+          party_tbl, use_container_width=True, height=340, hide_index=True
+      )
+    else:
+      st.info("No party-wise B2B data available.")
+    _html("</div>")
+
+  # Section 2B: Customer / Party-Wise B2B Analysis
+  _html("""
+    <div class="sec-header-rev">
+        <div class="sec-title">👥 Section 2B: Customer / Party-Wise B2B Performance Analysis</div>
+        <div class="sec-sub">Gross vs. Net Sale, Orders (Invoices) & Return Rate, Top 5 Monthly Trend, Revenue Share & Month × Customer Matrix</div>
+    </div>
+    """)
+
+  if not p_b2b_s.empty or not p_b2b_r.empty:
+    s_grp = (
+        p_b2b_s.groupby("Party_Name", as_index=False).agg(
+            Invoices=("Voucher_No", "nunique"),
+            Sold_Qty=("Quantity", "sum"),
+            Taxable_Sale=("Taxable_Value", "sum"),
+            Active_Months=("Year_Month", "nunique"),
+        )
+        if not p_b2b_s.empty
+        else pd.DataFrame(
+            columns=[
+                "Party_Name",
+                "Invoices",
+                "Sold_Qty",
+                "Taxable_Sale",
+                "Active_Months",
+            ]
+        )
+    )
+    r_grp = (
+        p_b2b_r.groupby("Party_Name", as_index=False).agg(
+            Credit_Notes=("Voucher_No", "nunique"),
+            Ret_Qty=("Return_Qty", "sum"),
+            Ret_Taxable=("Return_Taxable", "sum"),
+        )
+        if not p_b2b_r.empty
+        else pd.DataFrame(
+            columns=["Party_Name", "Credit_Notes", "Ret_Qty", "Ret_Taxable"]
+        )
+    )
+
+    cust_b2b = pd.merge(s_grp, r_grp, on="Party_Name", how="outer").fillna(0.0)
+    for c_int in [
+        "Invoices",
+        "Sold_Qty",
+        "Active_Months",
+        "Credit_Notes",
+        "Ret_Qty",
+    ]:
+      cust_b2b[c_int] = cust_b2b[c_int].round(0).astype(int)
+
+    tot_b2b_sale_all = float(cust_b2b["Taxable_Sale"].sum())
+    cust_b2b["Net_Sale"] = (
+        cust_b2b["Taxable_Sale"] - cust_b2b["Ret_Taxable"]
+    ).round(2)
+    cust_b2b["Avg_Invoice_Val"] = np.where(
+        cust_b2b["Invoices"] > 0,
+        (cust_b2b["Taxable_Sale"] / cust_b2b["Invoices"]).round(0),
+        0.0,
+    )
+    cust_b2b["Sale_Share_%"] = np.where(
+        tot_b2b_sale_all > 0,
+        (cust_b2b["Taxable_Sale"] / tot_b2b_sale_all * 100.0).round(1),
+        0.0,
+    )
+    cust_b2b["Return_%"] = np.where(
+        cust_b2b["Taxable_Sale"] > 0,
+        (cust_b2b["Ret_Taxable"] / cust_b2b["Taxable_Sale"] * 100.0).round(1),
+        0.0,
+    )
+    cust_b2b["Taxable_Sale"] = cust_b2b["Taxable_Sale"].round(2)
+    cust_b2b["Ret_Taxable"] = cust_b2b["Ret_Taxable"].round(2)
+    cust_b2b = cust_b2b.sort_values("Taxable_Sale", ascending=False).reset_index(
+        drop=True
+    )
+
+    c2b_top_l, c2b_top_r = st.columns([1.25, 1.0])
+    with c2b_top_l:
+      _html(
+          '<div class="card-box"><div class="card-title">1. Gross vs. Net'
+          " Taxable Sale by Party (₹)</div>"
+      )
+      c_bar = cust_b2b.iloc[::-1]
+      fig_cb = go.Figure()
+      fig_cb.add_trace(
+          go.Bar(
+              y=c_bar["Party_Name"],
+              x=c_bar["Taxable_Sale"],
+              name="Gross Taxable Sale (₹)",
+              orientation="h",
+              marker=dict(color="#4F46E5", cornerradius=5),
+          )
+      )
+      fig_cb.add_trace(
+          go.Bar(
+              y=c_bar["Party_Name"],
+              x=c_bar["Net_Sale"],
+              name="Net Sale After Return (₹)",
+              orientation="h",
+              marker=dict(color="#10B981", cornerradius=5),
+          )
+      )
+      _style_fig(
+          fig_cb,
+          height=350,
+          margins=dict(l=10, r=20, t=28, b=20),
+          hovermode="y unified",
+      )
+      fig_cb.update_layout(barmode="group", bargap=0.22)
+      st.plotly_chart(fig_cb, use_container_width=True, key="b2b_cust_gn_hub")
+      _html("</div>")
+
+    with c2b_top_r:
+      _html(
+          '<div class="card-box"><div class="card-title">2. Return % &'
+          " Invoices (Avg Order Value)</div>"
+      )
+      c_ret = cust_b2b.iloc[::-1]
+      ret_bar_cols = [
+          "#EF4444" if r >= 25.0 else ("#F59E0B" if r >= 12.0 else "#0EA5E9")
+          for r in c_ret["Return_%"]
+      ]
+      fig_cr = go.Figure(
+          go.Bar(
+              y=[
+                  f"{p} ({int(inv)} Inv)"
+                  for p, inv in zip(c_ret["Party_Name"], c_ret["Invoices"])
+              ],
+              x=c_ret["Return_%"],
+              orientation="h",
+              marker=dict(color=ret_bar_cols, cornerradius=6),
+              text=[
+                  f"{r:.1f}% (Avg ₹{avg:,.0f})"
+                  for r, avg in zip(c_ret["Return_%"], c_ret["Avg_Invoice_Val"])
+              ],
+              textposition="outside",
+              cliponaxis=False,
+          )
+      )
+      _style_fig(
+          fig_cr,
+          height=350,
+          margins=dict(l=10, r=115, t=20, b=20),
+          showlegend=False,
+      )
+      fig_cr.update_xaxes(
+          range=[0, max(float(c_ret["Return_%"].max()) * 1.45, 45.0)],
+          ticksuffix="%",
+      )
+      st.plotly_chart(fig_cr, use_container_width=True, key="b2b_cust_ret_hub")
+      _html("</div>")
+
+    c2b_bot_l, c2b_bot_r = st.columns([1.25, 1.0])
+    with c2b_bot_l:
+      _html(
+          '<div class="card-box"><div class="card-title">3. Monthly B2B Sale'
+          " Trend (Top 5 Parties)</div>"
+      )
+      if not p_b2b_s.empty:
+        piv_m = p_b2b_s.pivot_table(
+            index="Party_Name",
+            columns="Year_Month",
+            values="Taxable_Value",
+            aggfunc="sum",
+            fill_value=0.0,
+        ).sort_index(axis=1)
+        top5_pt = cust_b2b.head(5)["Party_Name"].tolist()
+        p5_cols = ["#4F46E5", "#0EA5E9", "#10B981", "#F59E0B", "#EC4899"]
+        fig_p5 = go.Figure()
+        for idx_p, pt_nm in enumerate(top5_pt):
+          if pt_nm in piv_m.index:
+            fig_p5.add_trace(
+                go.Bar(
+                    x=piv_m.columns.tolist(),
+                    y=piv_m.loc[pt_nm].to_numpy(dtype=float),
+                    name=pt_nm,
+                    marker=dict(color=p5_cols[idx_p % len(p5_cols)]),
+                )
+            )
+        _style_fig(
+            fig_p5,
+            height=360,
+            margins=dict(l=12, r=12, t=35, b=25),
+            hovermode="x unified",
+        )
+        fig_p5.update_layout(barmode="stack")
+        st.plotly_chart(fig_p5, use_container_width=True, key="b2b_top5_m_hub")
+      else:
+        st.info("No monthly B2B sales trend data.")
+      _html("</div>")
+
+    with c2b_bot_r:
+      _html(
+          '<div class="card-box"><div class="card-title">4. Revenue Share by'
+          " B2B Customer</div>"
+      )
+      pos_cust = cust_b2b[cust_b2b["Taxable_Sale"] > 0]
+      if not pos_cust.empty:
+        st.plotly_chart(
+            _make_donut_fig(
+                pos_cust["Party_Name"].tolist(),
+                pos_cust["Taxable_Sale"].tolist(),
+                [
+                    "#4F46E5",
+                    "#0EA5E9",
+                    "#10B981",
+                    "#F59E0B",
+                    "#EC4899",
+                    "#8B5CF6",
+                    "#14B8A6",
+                ],
+                f"<b>₹{tot_b2b_sale_all/1e5:.2f}L</b><br>Gross B2B",
+            ),
+            use_container_width=True,
+            key="b2b_cust_share_hub",
+        )
+      else:
+        st.info("No B2B customer share data.")
+      _html("</div>")
+
+    _html(
+        '<div class="card-box"><div class="card-title">📋 Customer /'
+        " Party-Wise B2B Scorecard & Month × Customer Matrix</div>"
+    )
+    _safe_dataframe(
+        cust_b2b[[
+            "Party_Name",
+            "Invoices",
+            "Sold_Qty",
+            "Taxable_Sale",
+            "Sale_Share_%",
+            "Avg_Invoice_Val",
+            "Credit_Notes",
+            "Ret_Qty",
+            "Ret_Taxable",
+            "Net_Sale",
+            "Return_%",
+            "Active_Months",
+        ]],
+        use_container_width=True,
+        height=260,
+        hide_index=True,
+    )
+    if not p_b2b_s.empty:
+      st.markdown("**🗓️ Month × Customer B2B Taxable Sale Matrix (₹)**")
+      piv_party_m = (
+          p_b2b_s.pivot_table(
+              index="Party_Name",
+              columns="Year_Month",
+              values="Taxable_Value",
+              aggfunc="sum",
+              fill_value=0.0,
+          )
+          .round(2)
+          .reset_index()
+      )
+      _safe_dataframe(
+          piv_party_m, use_container_width=True, height=220, hide_index=True
+      )
+    _html("</div>")
+  else:
+    cust_b2b = pd.DataFrame()
+    st.info("No customer-wise B2B data for selected filters.")
+
+  _html(
+      '<div class="card-box"><div class="card-title">🔍 B2B Return Audit'
+      " Details</div>"
+  )
+  if not p_b2b_aud.empty:
+    aud_cols = [
+        c
+        for c in [
+            "Date",
+            "Party_Name",
+            "Voucher_No",
+            "Ref_Invoice_No",
+            "SKU",
+            "Ret_Qty_Abs",
+            "Matched_Invoice_Sold_Qty",
+            "Party_Total_Sold_Qty",
+            "Ret_Val_Abs",
+            "Audit_Status",
+        ]
+        if c in p_b2b_aud.columns
+    ]
+    _safe_dataframe(
+        p_b2b_aud.sort_values("Date_dt", ascending=False)[aud_cols],
+        use_container_width=True,
+        height=260,
+        hide_index=True,
     )
   else:
-    st.info("No event-level P&L data available for selected filters.")
+    st.info("No B2B return audit entries in selected range.")
   _html("</div>")
+
+  # Section 3: Top SKUs & Download
+  _html("""
+    <div class="sec-header-ctrl">
+        <div class="sec-title">🏆 Section 3: Top SKUs & Excel Export</div>
+        <div class="sec-sub">Exhibition & B2B Top SKUs + Full Cleaned Multi-Sheet Workbook Export</div>
+    </div>
+    """)
+  s3_l, s3_r = st.columns(2)
+  with s3_l:
+    _html(
+        '<div class="card-box"><div class="card-title">🎪 Top 10 Exhibition'
+        " SKUs</div>"
+    )
+    if not p_exh.empty:
+      top_exh_sku = (
+          p_exh[p_exh["SKU_Clean"].str.upper() != "UNKNOWN"]
+          .groupby("SKU_Clean", as_index=False)
+          .agg(Qty=("Quantity", "sum"), Net_Revenue=("Net_Revenue", "sum"))
+          .sort_values("Net_Revenue", ascending=False)
+          .head(10)
+      )
+      top_exh_sku["Qty"] = top_exh_sku["Qty"].astype(int)
+      top_exh_sku["Net_Revenue"] = top_exh_sku["Net_Revenue"].round(2)
+      _safe_dataframe(
+          top_exh_sku, use_container_width=True, height=240, hide_index=True
+      )
+    else:
+      st.info("No Exhibition SKU data.")
+    _html("</div>")
+
+  with s3_r:
+    _html(
+        '<div class="card-box"><div class="card-title">🏢 Top 10 B2B'
+        " Wholesale SKUs</div>"
+    )
+    if not p_b2b_s.empty:
+      top_b2b_sku = (
+          p_b2b_s[p_b2b_s["SKU_Clean"].str.upper() != "UNKNOWN"]
+          .groupby(["SKU", "SKU_Clean"], as_index=False)
+          .agg(Sold_Qty=("Quantity", "sum"), Sales_Taxable=("Taxable_Value", "sum"))
+          .sort_values("Sales_Taxable", ascending=False)
+          .head(10)
+      )
+      top_b2b_sku["Sold_Qty"] = top_b2b_sku["Sold_Qty"].astype(int)
+      top_b2b_sku["Sales_Taxable"] = top_b2b_sku["Sales_Taxable"].round(2)
+      _safe_dataframe(
+          top_b2b_sku, use_container_width=True, height=240, hide_index=True
+      )
+    else:
+      st.info("No B2B SKU data.")
+    _html("</div>")
+
+  st.download_button(
+      label="📊 Download Complete Exhibition + B2B Report (Excel)",
+      data=_to_excel_bytes({
+          "Exhibition_Event_PnL": ev_pnl,
+          "Exhibition_Sales": p_exh,
+          "Exhibition_Expenses": p_exp,
+          "B2B_Customer_Scorecard": cust_b2b,
+          "B2B_Sales": p_b2b_s,
+          "B2B_Returns_Dedup": p_b2b_r,
+          "B2B_Return_Audit": p_b2b_aud,
+      }),
+      file_name=f"arth_life_exhibition_b2b_full_{start_date}_{end_date}.xlsx",
+      mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      key="dl_exb_hub_full_excel",
+  )
 
 
 # ==============================================================================
@@ -8211,10 +8882,3 @@ elif page_now == "💄 Nykaa Analysis":
   render_nykaa_page()
 elif page_now == "🎪 Exhibition & B2B":
   render_exhibition_b2b_page()
-
-
-
-
-
-
-        
