@@ -6602,6 +6602,7 @@ def render_shopify_forecast_page():
             <div class="kpi-ico" style="background:#F5F3FF;">🔮</div>
         </div>
         """)
+    
   with k4:
     _html(f"""
         <div class="kpi-card">
