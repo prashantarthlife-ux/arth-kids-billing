@@ -2215,8 +2215,12 @@ def _compute_exhibition_b2b_window_summary(
     start_date: datetime.date,
     end_date: datetime.date,
     df_b2b_ret: pd.DataFrame = None,
+    df_expenses: pd.DataFrame = None,
 ):
-  """Compute Exhibition or B2B totals & daily series (deducting B2B returns when provided)."""
+  """Compute Exhibition or B2B totals & daily series:
+  - Exhibition Net Sale = Total_Amount - Discount - Operating Expenses
+  - B2B Net Sale = Total Sale (Taxable_Value) - Voucher Discount - Return Sale
+  """
   empty_daily = pd.DataFrame(
       columns=[
           "Date",
@@ -2234,6 +2238,8 @@ def _compute_exhibition_b2b_window_summary(
       "gross_rev": 0.0,
       "net_rev": 0.0,
       "return_amt": 0.0,
+      "discount_amt": 0.0,
+      "expense_amt": 0.0,
       "orders_created": 0,
       "orders_dispatched": 0,
       "delivered_orders": 0,
@@ -2249,8 +2255,9 @@ def _compute_exhibition_b2b_window_summary(
       if "Sale_Type" in df_sales.columns
       else pd.Series([""] * len(df_sales), index=df_sales.index)
   )
+  st_norm = str(sale_type).strip().lower()
   sub = df_sales[
-      (st_series.str.lower() == str(sale_type).strip().lower())
+      (st_series.str.lower() == st_norm)
       & df_sales["Date_dt"].notna()
       & (df_sales["Date_dt"].dt.date >= start_date)
       & (df_sales["Date_dt"].dt.date <= end_date)
@@ -2258,7 +2265,7 @@ def _compute_exhibition_b2b_window_summary(
 
   ret_sub = pd.DataFrame()
   if (
-      str(sale_type).strip().lower() == "b2b"
+      st_norm == "b2b"
       and df_b2b_ret is not None
       and not df_b2b_ret.empty
       and "Date_dt" in df_b2b_ret.columns
@@ -2269,9 +2276,23 @@ def _compute_exhibition_b2b_window_summary(
         & (df_b2b_ret["Date_dt"].dt.date <= end_date)
     ].copy()
 
-  if sub.empty and ret_sub.empty:
+  exp_sub = pd.DataFrame()
+  if (
+      st_norm == "exhibition"
+      and df_expenses is not None
+      and not df_expenses.empty
+      and "Date_dt" in df_expenses.columns
+  ):
+    exp_sub = df_expenses[
+        df_expenses["Date_dt"].notna()
+        & (df_expenses["Date_dt"].dt.date >= start_date)
+        & (df_expenses["Date_dt"].dt.date <= end_date)
+    ].copy()
+
+  if sub.empty and ret_sub.empty and exp_sub.empty:
     return empty_res
 
+  disc_amt = 0.0
   if not sub.empty:
     sub["_d"] = sub["Date_dt"].dt.date
     v_col = _find_col(
@@ -2288,29 +2309,63 @@ def _compute_exhibition_b2b_window_summary(
       sub["_bill_key"] = sub.index.astype(str)
 
     gross_col = _find_col(sub, ["Total_Amount", "Taxable_Value", "Net_Revenue"])
-    net_col = _find_col(sub, ["Net_Revenue", "Taxable_Value", "Total_Amount"])
     sub["_g_amt"] = _to_num(sub[gross_col]) if gross_col else 0.0
-    sub["_n_amt"] = _to_num(sub[net_col]) if net_col else 0.0
+
+    if st_norm == "b2b":
+      vdisc_col = _find_col(sub, ["Voucher_Discount_Allowed"])
+      if vdisc_col:
+        sub["_vdisc"] = _to_num(sub[vdisc_col])
+        disc_amt = float(
+            sub.groupby("_bill_key")["_vdisc"].first().sum()
+        )
+    else:
+      disc_col = _find_col(sub, ["Discount"])
+      if disc_col:
+        sub["_disc"] = _to_num(sub[disc_col])
+        disc_amt = float(sub["_disc"].sum())
 
     gross_rev = float(sub["_g_amt"].sum())
-    net_rev = float(sub["_n_amt"].sum())
     ord_cnt = int(sub["_bill_key"].nunique())
 
-    daily = (
-        sub.groupby("_d")
-        .agg(
-            Gross_Revenue=("_g_amt", "sum"),
-            Net_Revenue=("_n_amt", "sum"),
-            Orders_Created=("_bill_key", "nunique"),
-        )
-        .reset_index()
-        .rename(columns={"_d": "Date"})
-    )
+    if st_norm == "b2b":
+      d_disc = (
+          sub.groupby(["_d", "_bill_key"])["_vdisc"].first().reset_index().groupby("_d")["_vdisc"].sum()
+          if "_vdisc" in sub.columns
+          else pd.Series(dtype=float)
+      )
+      daily = (
+          sub.groupby("_d")
+          .agg(
+              Gross_Revenue=("_g_amt", "sum"),
+              Orders_Created=("_bill_key", "nunique"),
+          )
+          .reset_index()
+          .rename(columns={"_d": "Date"})
+      )
+      daily["_d_disc"] = daily["Date"].map(d_disc).fillna(0.0) if not d_disc.empty else 0.0
+      daily["Net_Revenue"] = daily["Gross_Revenue"] - daily["_d_disc"]
+      daily = daily.drop(columns=["_d_disc"])
+    else:
+      d_disc_s = sub["_disc"] if "_disc" in sub.columns else pd.Series(0.0, index=sub.index)
+      daily = (
+          sub.assign(_d_disc=d_disc_s)
+          .groupby("_d")
+          .agg(
+              Gross_Revenue=("_g_amt", "sum"),
+              _d_disc=("_d_disc", "sum"),
+              Orders_Created=("_bill_key", "nunique"),
+          )
+          .reset_index()
+          .rename(columns={"_d": "Date"})
+      )
+      daily["Net_Revenue"] = daily["Gross_Revenue"] - daily["_d_disc"]
+      daily = daily.drop(columns=["_d_disc"])
+
     daily["Orders_Dispatched"] = daily["Orders_Created"].astype(int)
     daily["Delivered_Orders"] = daily["Orders_Created"].astype(int)
     daily["Return_RTO_Orders"] = 0
   else:
-    gross_rev, net_rev, ord_cnt = 0.0, 0.0, 0
+    gross_rev, ord_cnt = 0.0, 0
     daily = pd.DataFrame(
         columns=[
             "Date",
@@ -2335,7 +2390,6 @@ def _compute_exhibition_b2b_window_summary(
         if r_vouch_col
         else int(len(ret_sub))
     )
-    net_rev = max(net_rev - ret_amt, 0.0)
     r_daily = (
         ret_sub.assign(_d=ret_sub["Date_dt"].dt.date, _r_val=r_vals)
         .groupby("_d")
@@ -2350,7 +2404,7 @@ def _compute_exhibition_b2b_window_summary(
       daily = pd.DataFrame({
           "Date": r_daily["Date"],
           "Gross_Revenue": 0.0,
-          "Net_Revenue": 0.0,
+          "Net_Revenue": -r_daily["_ret_amt"].astype(float),
           "Orders_Created": 0,
           "Orders_Dispatched": 0,
           "Delivered_Orders": 0,
@@ -2358,15 +2412,50 @@ def _compute_exhibition_b2b_window_summary(
       })
     else:
       daily = daily.merge(r_daily, on="Date", how="outer").fillna(0.0)
-      daily["Net_Revenue"] = np.maximum(
-          daily["Net_Revenue"] - daily["_ret_amt"], 0.0
-      )
+      daily["Net_Revenue"] = daily["Net_Revenue"] - daily["_ret_amt"]
       daily["Return_RTO_Orders"] = (
           daily["Return_RTO_Orders"] + daily["_ret_cnt"]
       ).astype(int)
       for ci in ["Orders_Created", "Orders_Dispatched", "Delivered_Orders"]:
         daily[ci] = daily[ci].astype(int)
       daily = daily.drop(columns=["_ret_amt", "_ret_cnt"])
+
+  exp_amt = 0.0
+  if not exp_sub.empty and "Amount" in exp_sub.columns:
+    exp_amt = float(_to_num(exp_sub["Amount"]).sum())
+    e_daily = (
+        exp_sub.assign(_d=exp_sub["Date_dt"].dt.date, _e_amt=_to_num(exp_sub["Amount"]))
+        .groupby("_d")["_e_amt"]
+        .sum()
+        .reset_index()
+        .rename(columns={"_d": "Date"})
+    )
+    if daily.empty:
+      daily = pd.DataFrame({
+          "Date": e_daily["Date"],
+          "Gross_Revenue": 0.0,
+          "Net_Revenue": -e_daily["_e_amt"].astype(float),
+          "Orders_Created": 0,
+          "Orders_Dispatched": 0,
+          "Delivered_Orders": 0,
+          "Return_RTO_Orders": 0,
+      })
+    else:
+      daily = daily.merge(e_daily, on="Date", how="outer").fillna(0.0)
+      daily["Net_Revenue"] = daily["Net_Revenue"] - daily["_e_amt"]
+      for ci in ["Orders_Created", "Orders_Dispatched", "Delivered_Orders", "Return_RTO_Orders"]:
+        daily[ci] = daily[ci].astype(int)
+      daily = daily.drop(columns=["_e_amt"])
+
+  # Exact user formulas:
+  # Exhibition Net Sale = Total Sale - Discount - Expenses
+  # B2B Net Sale = Total Sale - Discount - Return Sale
+  if st_norm == "exhibition":
+    net_rev = gross_rev - disc_amt - exp_amt
+  elif st_norm == "b2b":
+    net_rev = gross_rev - disc_amt - ret_amt
+  else:
+    net_rev = gross_rev - disc_amt - ret_amt - exp_amt
 
   daily["Channel"] = sale_type
   daily = daily[[
@@ -2385,6 +2474,8 @@ def _compute_exhibition_b2b_window_summary(
       "gross_rev": gross_rev,
       "net_rev": net_rev,
       "return_amt": ret_amt,
+      "discount_amt": disc_amt,
+      "expense_amt": exp_amt,
       "orders_created": ord_cnt,
       "orders_dispatched": ord_cnt,
       "delivered_orders": ord_cnt,
@@ -2932,7 +3023,7 @@ def render_combined_channels_page():
       "Myntra": _compute_myntra_window_summary(df_myntra, start_date, end_date),
       "Nykaa": _compute_nykaa_window_summary(df_nykaa, start_date, end_date),
       "Exhibition": _compute_exhibition_b2b_window_summary(
-          df_exhib_sales, "Exhibition", start_date, end_date
+          df_exhib_sales, "Exhibition", start_date, end_date, df_expenses=df_exhib_exp
       ),
       "B2B": _compute_exhibition_b2b_window_summary(
           df_exhib_sales, "B2B", start_date, end_date, df_b2b_ret=df_b2b_ret_comb
@@ -2949,7 +3040,7 @@ def render_combined_channels_page():
       "Myntra": _compute_myntra_window_summary(df_myntra, prev_start, prev_end),
       "Nykaa": _compute_nykaa_window_summary(df_nykaa, prev_start, prev_end),
       "Exhibition": _compute_exhibition_b2b_window_summary(
-          df_exhib_sales, "Exhibition", prev_start, prev_end
+          df_exhib_sales, "Exhibition", prev_start, prev_end, df_expenses=df_exhib_exp
       ),
       "B2B": _compute_exhibition_b2b_window_summary(
           df_exhib_sales, "B2B", prev_start, prev_end, df_b2b_ret=df_b2b_ret_comb
@@ -3230,61 +3321,76 @@ def render_combined_channels_page():
         '<div class="card-box"><div class="card-title">🏪 Channel-Wise Gross'
         " vs. Net Revenue + Total Expenses</div>"
     )
+    _ch_labels = ch_summary_df["Channel"].tolist() + (
+        ["Total Expenses"] if (offline_channels_selected and expenses_loaded) else []
+    )
+    _g_vals = ch_summary_df["Gross_Revenue_INR"].tolist() + (
+        [0.0] if (offline_channels_selected and expenses_loaded) else []
+    )
+    _n_vals = ch_summary_df["Net_Revenue_INR"].tolist() + (
+        [0.0] if (offline_channels_selected and expenses_loaded) else []
+    )
+    _e_vals = ([0.0] * len(ch_summary_df)) + (
+        [total_operating_expenses] if (offline_channels_selected and expenses_loaded) else []
+    )
+
+    def _fmt_rev_lbl(v):
+      if v <= 0:
+        return ""
+      return f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
+
     fig_ch_gn = go.Figure()
     fig_ch_gn.add_trace(
         go.Bar(
-            x=ch_summary_df["Channel"],
-            y=ch_summary_df["Gross_Revenue_INR"],
+            x=_ch_labels,
+            y=_g_vals,
             name="Gross Revenue (₹)",
-            marker=dict(color="#4F46E5", cornerradius=7),
-            text=[
-                f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
-                for v in ch_summary_df["Gross_Revenue_INR"]
-            ],
+            marker=dict(color="#4F46E5", cornerradius=6),
+            text=[_fmt_rev_lbl(v) for v in _g_vals],
             textposition="outside",
+            textfont=dict(size=10, color="#1E293B"),
             cliponaxis=False,
         )
     )
     fig_ch_gn.add_trace(
         go.Bar(
-            x=ch_summary_df["Channel"],
-            y=ch_summary_df["Net_Revenue_INR"],
+            x=_ch_labels,
+            y=_n_vals,
             name="Net Revenue (₹)",
-            marker=dict(color="#10B981", cornerradius=7),
-            text=[
-                f"₹{v/1e5:.2f}L" if v >= 100000 else f"₹{v:,.0f}"
-                for v in ch_summary_df["Net_Revenue_INR"]
-            ],
+            marker=dict(color="#10B981", cornerradius=6),
+            text=[_fmt_rev_lbl(v) for v in _n_vals],
             textposition="outside",
+            textfont=dict(size=10, color="#1E293B"),
             cliponaxis=False,
         )
     )
     if offline_channels_selected and expenses_loaded:
       fig_ch_gn.add_trace(
           go.Bar(
-              x=["Total Expenses"],
-              y=[total_operating_expenses],
+              x=_ch_labels,
+              y=_e_vals,
               name="Total Expenses (Exhibition Operating)",
-              marker=dict(color="#EF4444", cornerradius=7),
-              text=[f"₹{total_operating_expenses:,.0f}"],
+              marker=dict(color="#EF4444", cornerradius=6),
+              text=[_fmt_rev_lbl(v) for v in _e_vals],
               textposition="outside",
+              textfont=dict(size=10, color="#991B1B"),
               cliponaxis=False,
-              hovertemplate="Total Exhibition Operating Expenses: ₹%{y:,.2f}<extra></extra>",
           )
       )
 
     max_ch_rev = max(
-        float(ch_summary_df["Gross_Revenue_INR"].max()) * 1.28,
-        total_operating_expenses * 1.28,
-        100.0
+        float(ch_summary_df["Gross_Revenue_INR"].max()) * 1.18,
+        total_operating_expenses * 1.18,
+        100.0,
     )
     _style_fig(
         fig_ch_gn,
-        height=395,
-        margins=dict(l=12, r=12, t=36, b=30),
+        height=410,
+        margins=dict(l=14, r=14, t=48, b=42),
         hovermode="x unified",
     )
-    fig_ch_gn.update_layout(barmode="group", bargap=0.28)
+    fig_ch_gn.update_layout(barmode="group", bargap=0.24, bargroupgap=0.08)
+    fig_ch_gn.update_xaxes(tickfont=dict(size=10.5, color="#1E293B"))
     fig_ch_gn.update_yaxes(range=[0, max_ch_rev])
     st.plotly_chart(
         fig_ch_gn, use_container_width=True, key="comb_ch_gn_chart"
@@ -8111,14 +8217,21 @@ def render_exhibition_b2b_page():
   )
 
   exh_gross = float(p_exh["Total_Amount"].sum()) if not p_exh.empty else 0.0
-  exh_net = float(p_exh["Net_Revenue"].sum()) if not p_exh.empty else 0.0
+  exh_disc_tot = float(p_exh["Discount"].sum()) if (not p_exh.empty and "Discount" in p_exh.columns) else 0.0
   exh_qty = int(p_exh["Quantity"].sum()) if not p_exh.empty else 0
   exh_bills = int(p_exh["Bill_No"].nunique()) if not p_exh.empty else 0
   exh_exp_tot = float(p_exp["Amount"].sum()) if not p_exp.empty else 0.0
-  exh_profit = exh_net - exh_exp_tot
+  # Exhibition Net Sale = Total Sale - Expenses - Discount
+  exh_net = exh_gross - exh_exp_tot - exh_disc_tot
+  exh_profit = exh_net
 
   b2b_gross_sale = (
       float(p_b2b_s["Taxable_Value"].sum()) if not p_b2b_s.empty else 0.0
+  )
+  b2b_disc_tot = (
+      float(p_b2b_s.groupby("Voucher_No")["Voucher_Discount_Allowed"].first().sum())
+      if (not p_b2b_s.empty and "Voucher_Discount_Allowed" in p_b2b_s.columns)
+      else 0.0
   )
   b2b_sold_qty = int(p_b2b_s["Quantity"].sum()) if not p_b2b_s.empty else 0
   b2b_inv_cnt = int(p_b2b_s["Voucher_No"].nunique()) if not p_b2b_s.empty else 0
@@ -8129,7 +8242,8 @@ def render_exhibition_b2b_page():
   b2b_ret_qty = int(p_b2b_r["Return_Qty"].sum()) if not p_b2b_r.empty else 0
   b2b_cn_cnt = int(p_b2b_r["Voucher_No"].nunique()) if not p_b2b_r.empty else 0
 
-  b2b_net_sale = b2b_gross_sale - b2b_ret_val
+  # B2B Net Sale = Total Sale - Discount - Return Sale
+  b2b_net_sale = b2b_gross_sale - b2b_disc_tot - b2b_ret_val
   b2b_net_qty = b2b_sold_qty - b2b_ret_qty
   b2b_ret_pct = (
       (b2b_ret_val / b2b_gross_sale * 100.0) if b2b_gross_sale > 0 else 0.0
